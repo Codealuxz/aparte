@@ -1,7 +1,9 @@
 [package]
 name = "aparte"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/Codealuxz/aparte"
 publish = false
 
 [lib]
@@ -21,14 +23,18 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 getrandom = "0.4"
 hkdf = "0.13"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 snow = "0.10"
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+unicode-normalization = "0.1"
+unicode-security = "0.1.4"
 url = "2"
 zeroize = { version = "1", features = ["derive"] }
+zxcvbn = { version = "3.1", default-features = false }
 bech32 = "0.12.0"
 
 [target.'cfg(unix)'.dependencies]

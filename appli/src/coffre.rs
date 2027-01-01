@@ -12,8 +12,11 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::adresse::Adresse;
+use crate::pseudo::{est_reserve, meme_nom};
 
 pub const CODE_MIN: usize = 8;
+/// Sans plafond, un membre qui revient sans cesse avec une clé neuve ferait grossir le coffre jusqu'à le rendre illisible.
+pub const CONNUS_MAX: usize = 200;
 
 const MAGIE: &[u8; 8] = b"APARTE1\0";
 const TAILLE_SEL: usize = 16;
@@ -48,6 +51,8 @@ pub struct Contenu {
     pub animations_reduites: bool,
     #[serde(default = "vrai")]
     pub brouiller_en_arriere_plan: bool,
+    #[serde(default)]
+    pub captures_permises: bool,
 }
 
 fn vrai() -> bool {
@@ -55,13 +60,52 @@ fn vrai() -> bool {
 }
 
 impl Contenu {
+    pub fn nouveau(pseudo: String, (cle_privee, cle_publique): ([u8; 32], [u8; 32]), secret_salon: [u8; 32], relais: String, inviteur: Option<Adresse>) -> Self {
+        Self {
+            pseudo,
+            cle_privee,
+            cle_publique,
+            secret_salon,
+            relais,
+            connus: Vec::new(),
+            inviteur,
+            animations_reduites: false,
+            brouiller_en_arriere_plan: true,
+            captures_permises: false,
+        }
+    }
+
     pub fn verifie(&self, cle: &[u8; 32]) -> bool {
         self.connus.iter().any(|c| c.cle == *cle && c.verifie)
+    }
+
+    /// Ce pseudo appartient-il déjà à quelqu'un d'autre ? Une clé vérifiée garde le nom sous lequel elle l'a été, pas davantage.
+    pub fn usurpe(&self, cle: &[u8; 32], pseudo: &str) -> bool {
+        // Une copie de ta clé peut porter ton pseudo, pas celui d'un autre.
+        if *cle == self.cle_publique && meme_nom(&self.pseudo, pseudo) {
+            return false;
+        }
+        let sien = self.connus.iter().find(|c| c.cle == *cle && meme_nom(&c.pseudo, pseudo));
+        let verifie = sien.is_some_and(|c| c.verifie);
+        if verifie {
+            return false;
+        }
+        est_reserve(pseudo)
+            || meme_nom(&self.pseudo, pseudo)
+            || self.connus.iter().any(|c| c.cle != *cle && (sien.is_none() || c.verifie) && meme_nom(&c.pseudo, pseudo))
     }
 
     /// Retient un correspondant. `verifie` à `None` garde la confiance déjà accordée. Renvoie vrai s'il faut enregistrer.
     pub fn retenir(&mut self, cle: [u8; 32], pseudo: &str, verifie: Option<bool>) -> bool {
         let Some(connu) = self.connus.iter_mut().find(|c| c.cle == cle) else {
+            // Le dernier venu cède sa place : une foule d'inconnus ne chasse ni les anciens, ni les clés vérifiées.
+            if self.connus.len() >= CONNUS_MAX {
+                match self.connus.iter().rposition(|c| !c.verifie) {
+                    Some(dernier) => drop(self.connus.remove(dernier)),
+                    None if verifie != Some(true) => return false,
+                    None => {}
+                }
+            }
             self.connus.push(Connu { cle, pseudo: pseudo.to_owned(), verifie: verifie.unwrap_or(false) });
             return true;
         };
@@ -69,6 +113,23 @@ impl Contenu {
         let change = *connu != nouveau;
         *connu = nouveau;
         change
+    }
+
+    /// Retire la vérification. Si un autre porte ce nom, la clé redevient inconnue : un imposteur vérifié par erreur
+    /// garderait sinon le nom sans plus jamais déclencher d'alerte.
+    pub fn douter(&mut self, cle: &[u8; 32]) {
+        let Some(place) = self.connus.iter().position(|c| c.cle == *cle) else { return };
+        let partage = self.connus.iter().any(|c| c.cle != *cle && meme_nom(&c.pseudo, &self.connus[place].pseudo));
+        if partage {
+            self.connus.remove(place);
+        } else {
+            self.connus[place].verifie = false;
+        }
+    }
+
+    /// Plus de place pour retenir cette clé sans en oublier une autre.
+    pub fn carnet_plein(&self, cle: &[u8; 32]) -> bool {
+        self.connus.len() >= CONNUS_MAX && !self.connus.iter().any(|c| c.cle == *cle)
     }
 }
 
@@ -123,8 +184,20 @@ pub struct Coffre {
 }
 
 impl Coffre {
+    /// Une clé arrachée pendant le remplacement peut ne laisser que la copie, déjà complète : elle reprend sa place.
+    pub fn recuperer(chemin: &Path) {
+        if !chemin.exists() && Self::copie_complete(chemin) {
+            // En cas d'échec, `creer` refuse d'écraser la copie : rien n'est perdu.
+            let _ = fs::rename(chemin.with_extension("nouveau"), chemin);
+        }
+    }
+
+    fn copie_complete(chemin: &Path) -> bool {
+        fs::read(chemin.with_extension("nouveau")).is_ok_and(|octets| octets.len() > TAILLE_ENTETE + TAILLE_NONCE + 16 && octets.starts_with(MAGIE))
+    }
+
     pub fn creer(chemin: &Path, code: &str, contenu: Contenu) -> Result<Self, ErreurCoffre> {
-        if chemin.exists() {
+        if chemin.exists() || Self::copie_complete(chemin) {
             return Err(ErreurCoffre::DejaPresent);
         }
         let (entete, cle) = nouvelle_cle(code)?;
@@ -166,6 +239,10 @@ impl Coffre {
             .encrypt(&XNonce::from(nonce), Payload { msg: &clair, aad: &self.entete })
             .map_err(|_| ErreurCoffre::Disque("chiffrement impossible".into()))?;
 
+        if (TAILLE_ENTETE + TAILLE_NONCE + secret.len()) as u64 > TAILLE_MAX_FICHIER {
+            return Err(ErreurCoffre::Disque("le coffre serait trop gros pour être relu".into()));
+        }
+
         let provisoire = self.chemin.with_extension("nouveau");
         let mut fichier = File::create(&provisoire)?;
         fichier.write_all(&self.entete)?;
@@ -184,9 +261,19 @@ impl Coffre {
         self.enregistrer().inspect_err(|_| (self.entete, self.cle) = ancien)
     }
 
+    /// Le dossier où vit le coffre, donc la clé.
+    pub fn dossier(&self) -> &Path {
+        self.chemin.parent().unwrap_or(&self.chemin)
+    }
+
     pub fn code_correct(&self, code: &str) -> bool {
         deriver(code, &self.entete).is_ok_and(|cle| *cle == *self.cle)
     }
+}
+
+/// Le fichier du coffre peut être copié et attaqué tranquillement ailleurs : un code devinable ne protégerait rien.
+pub fn code_trop_facile(code: &str) -> bool {
+    zxcvbn::zxcvbn(code, &["aparte"]).score() < zxcvbn::Score::Three
 }
 
 pub fn hasard<const N: usize>() -> Result<[u8; N], ErreurCoffre> {

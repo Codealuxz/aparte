@@ -1,11 +1,14 @@
 //! Le lien avec le relais. Tourne dans son propre fil et parle à l'interface par messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use eframe::egui::ColorImage;
 use serde::Deserialize;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
@@ -13,8 +16,10 @@ use tungstenite::{Error as ErreurWs, HandshakeError, Message as Trame, WebSocket
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::photo;
+use crate::pseudo::nettoyer_pseudo;
 use crate::salon;
-use crate::session::{Paquet, Recu, Session, SessionRompue};
+use crate::session::{MORCEAU, Paquet, Recu, Session, SessionRompue};
 
 const DELAI_CONNEXION: Duration = Duration::from_secs(8);
 const ATTENTE_LECTURE: Duration = Duration::from_millis(40);
@@ -23,6 +28,28 @@ const SILENCE_MAX: Duration = Duration::from_secs(80);
 const REPRISES: [u64; 5] = [1, 2, 5, 10, 20];
 const TAILLE_MAX_TRAME: usize = 64 * 1024;
 const TAILLE_ID: usize = 8;
+/// Le relais n'en accepte que 12. Un relais malveillant pourrait en annoncer sans fin.
+const MEMBRES_MAX: usize = 32;
+
+/// Le relais coupe au-delà de 40 trames par seconde, avec une réserve de 200 : on reste en dessous.
+const TRAMES_RESERVE: f32 = 120.0;
+const TRAMES_PAR_SECONDE: f32 = 30.0;
+/// Les images laissent toujours de quoi faire passer les messages et les accusés.
+const TRAMES_HORS_IMAGES: f32 = 20.0;
+/// Ce qu'un membre peut nous envoyer. Chaque message demande un accusé : sans limite, il nous ferait dépasser la nôtre.
+const MESSAGES_RESERVE: f32 = 20.0;
+const MESSAGES_PAR_SECONDE: f32 = 3.0;
+/// Chaque arrivant nous coûte deux trames : un membre qui se reconnecterait sans cesse nous ferait exclure du relais.
+const POIGNEES_RESERVE: f32 = 40.0;
+const POIGNEES_PAR_SECONDE: f32 = 4.0;
+
+/// Morceaux d'image en route vers un membre : au-delà, on attend son accusé pour ne pas noyer une connexion lente.
+const FENETRE: u32 = 6;
+const PAS_ACCUSE: u32 = 3;
+const DUS_MAX: usize = 64;
+/// Sans nouvelles d'un membre, ou s'il traîne trop, son image est abandonnée pour ne pas bloquer celles des autres.
+const PATIENCE_IMAGE: Duration = Duration::from_secs(30);
+const DUREE_IMAGE: Duration = Duration::from_secs(180);
 
 pub type IdMembre = [u8; TAILLE_ID];
 
@@ -36,7 +63,9 @@ pub struct Acces {
 
 pub enum Ordre {
     Envoyer { id: u64, texte: String },
-    Effacer,
+    Image { id: u64, jpeg: Vec<u8> },
+    /// Les clés de tous ceux qui ont pu lire la conversation. Les absents recevront l'ordre à leur retour.
+    Effacer { chez: Vec<[u8; 32]> },
     Pseudo(String),
 }
 
@@ -52,10 +81,18 @@ pub enum Evenement {
     Lien(Lien),
     Arrivee { id: IdMembre, cle: [u8; 32], pseudo: String },
     Depart { id: IdMembre },
+    /// Ce membre a envoyé une trame illisible : sa session est fermée, pas celles des autres.
+    Rompu { id: IdMembre },
+    TropBavard { id: IdMembre },
     Message { de: IdMembre, id: u64, texte: String, chiffre: Vec<u8> },
-    Parti { id: u64, chiffre: Vec<u8>, destinataires: usize },
-    Recu { id: u64 },
+    Parti { id: u64, chiffre: Vec<u8>, destinataires: Vec<IdMembre> },
+    Recu { de: IdMembre, id: u64 },
+    /// Une image avance, de 0 à 1. `de` est vide pour une image que l'utilisateur envoie.
+    Transfert { de: Option<IdMembre>, id: u64, part: f32 },
+    /// `pixels` est vide quand l'image reçue est illisible ou refusée.
+    Image { de: IdMembre, id: u64, pixels: Option<Arc<ColorImage>>, chiffre: Vec<u8> },
     Efface { par: IdMembre },
+    EffaceChez { cle: [u8; 32] },
 }
 
 /// Le lien se ferme tout seul quand cette poignée est détruite.
@@ -80,6 +117,8 @@ impl Reseau {
                 ordres: ordres_recus,
                 interface: Interface { emetteur, reveiller: Box::new(reveiller) },
                 membres: HashMap::new(),
+                envois: VecDeque::new(),
+                a_effacer: HashSet::new(),
             }
             .tourner()
         });
@@ -112,9 +151,92 @@ impl Interface {
     }
 }
 
+/// Un seau qui se remplit avec le temps et que chaque trame vide d'un cran.
+struct Debit {
+    reste: f32,
+    reserve: f32,
+    par_seconde: f32,
+    vu: Instant,
+}
+
+impl Debit {
+    fn new(reserve: f32, par_seconde: f32) -> Self {
+        Self { reste: reserve, reserve, par_seconde, vu: Instant::now() }
+    }
+
+    fn reste(&mut self) -> f32 {
+        let ecoule = self.vu.elapsed();
+        self.vu += ecoule;
+        self.reste = (self.reste + ecoule.as_secs_f32() * self.par_seconde).min(self.reserve);
+        self.reste
+    }
+
+    fn prendre(&mut self) -> bool {
+        let possible = self.reste() >= 1.0;
+        if possible {
+            self.reste -= 1.0;
+        }
+        possible
+    }
+}
+
 struct Membre {
     session: Session,
-    pseudo: Option<String>,
+    /// Vide tant qu'il n'a pas dit bonjour : rien ne lui est envoyé et rien n'est accepté de lui.
+    cle: Option<[u8; 32]>,
+    images: bool,
+    debit: Debit,
+    averti: bool,
+    dus: VecDeque<Paquet>,
+    reception: Option<Reception>,
+}
+
+impl Membre {
+    /// Un accusé à lui renvoyer dès que le débit le permet.
+    fn devoir(&mut self, paquet: Paquet) {
+        if self.dus.len() >= DUS_MAX {
+            self.dus.pop_front();
+        }
+        self.dus.push_back(paquet);
+    }
+
+    fn new(session: Session) -> Self {
+        let debit = Debit::new(MESSAGES_RESERVE, MESSAGES_PAR_SECONDE);
+        Self { session, cle: None, images: false, debit, averti: false, dus: VecDeque::new(), reception: None }
+    }
+}
+
+/// Une image qui arrive, morceau par morceau.
+struct Reception {
+    id: u64,
+    taille: usize,
+    morceaux: u32,
+    octets: Zeroizing<Vec<u8>>,
+}
+
+struct Envoi {
+    id: u64,
+    jpeg: Zeroizing<Vec<u8>>,
+    cibles: Vec<Cible>,
+}
+
+struct Cible {
+    id: IdMembre,
+    partis: u32,
+    arrives: u32,
+    /// Départ du premier morceau : l'attente derrière une autre image ne compte pas.
+    debut: Instant,
+    vue: Instant,
+}
+
+impl Cible {
+    fn traine(&self, total: u32) -> bool {
+        self.partis > 0 && self.arrives < total && (self.vue.elapsed() > PATIENCE_IMAGE || self.debut.elapsed() > DUREE_IMAGE)
+    }
+}
+
+fn morceaux(taille: usize) -> u32 {
+    taille.div_ceil(MORCEAU) as u32
 }
 
 #[derive(Deserialize)]
@@ -138,12 +260,35 @@ impl From<ErreurWs> for Fin {
 
 type Prise = WebSocket<MaybeTlsStream<TcpStream>>;
 
+/// La connexion au relais, qui compte ce qu'elle envoie.
+struct Ligne {
+    prise: Prise,
+    debit: Debit,
+    poignees: Debit,
+    accueillie: bool,
+}
+
+impl Ligne {
+    fn poster(&mut self, id: IdMembre, chiffre: &[u8]) -> Result<(), Fin> {
+        self.debit.reste -= 1.0;
+        Ok(self.prise.send(Trame::Binary([&id[..], chiffre].concat().into()))?)
+    }
+
+    fn envoyer(&mut self, id: IdMembre, membre: &mut Membre, paquet: &Paquet) -> Result<Vec<u8>, Fin> {
+        let chiffre = membre.session.envoyer(paquet).map_err(|_| Fin::Coupure("Le chiffrement a échoué.".into()))?;
+        self.poster(id, &chiffre)?;
+        Ok(chiffre)
+    }
+}
+
 struct Moteur {
     acces: Acces,
     partagee: Zeroizing<[u8; 32]>,
     ordres: Receiver<Ordre>,
     interface: Interface,
     membres: HashMap<IdMembre, Membre>,
+    envois: VecDeque<Envoi>,
+    a_effacer: HashSet<[u8; 32]>,
 }
 
 impl Moteur {
@@ -153,18 +298,22 @@ impl Moteur {
             self.interface.dire(Evenement::Lien(Lien::Connexion));
             let mut connecte_a = None;
             let fin = match self.connecter() {
-                Ok(mut prise) => {
+                Ok(prise) => {
                     connecte_a = Some(Instant::now());
                     self.interface.dire(Evenement::Lien(Lien::Connecte));
-                    let fin = self.converser(&mut prise);
-                    let _ = prise.close(None);
-                    let _ = prise.flush();
+                    let debit = Debit::new(TRAMES_RESERVE, TRAMES_PAR_SECONDE);
+                    let poignees = Debit::new(POIGNEES_RESERVE, POIGNEES_PAR_SECONDE);
+                    let mut ligne = Ligne { prise, debit, poignees, accueillie: false };
+                    let fin = self.converser(&mut ligne);
+                    let _ = ligne.prise.close(None);
+                    let _ = ligne.prise.flush();
                     fin
                 }
                 Err(raison) => Fin::Coupure(raison),
             };
+            self.envois.clear();
             for (id, membre) in self.membres.drain() {
-                if membre.pseudo.is_some() {
+                if membre.cle.is_some() {
                     self.interface.dire(Evenement::Depart { id });
                 }
             }
@@ -187,7 +336,8 @@ impl Moteur {
         loop {
             match self.ordres.recv_timeout(echeance.saturating_duration_since(Instant::now())) {
                 Ok(Ordre::Pseudo(pseudo)) => self.acces.pseudo = pseudo,
-                Ok(_) => {}
+                Ok(Ordre::Effacer { chez }) => self.a_effacer.extend(chez),
+                Ok(Ordre::Envoyer { id, .. } | Ordre::Image { id, .. }) => self.interface.dire(Evenement::Parti { id, chiffre: Vec::new(), destinataires: Vec::new() }),
                 Err(mpsc::RecvTimeoutError::Timeout) => return true,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             }
@@ -216,13 +366,13 @@ impl Moteur {
         Ok(prise)
     }
 
-    fn converser(&mut self, prise: &mut Prise) -> Fin {
+    fn converser(&mut self, ligne: &mut Ligne) -> Fin {
         let mut dernier_signe = Instant::now();
         loop {
-            match prise.read() {
+            match ligne.prise.read() {
                 Ok(trame) => {
                     dernier_signe = Instant::now();
-                    if let Err(fin) = self.traiter(prise, trame) {
+                    if let Err(fin) = self.traiter(ligne, trame) {
                         return fin;
                     }
                 }
@@ -235,7 +385,7 @@ impl Moteur {
             loop {
                 match self.ordres.try_recv() {
                     Ok(ordre) => {
-                        if let Err(fin) = self.obeir(prise, ordre) {
+                        if let Err(fin) = self.obeir(ligne, ordre) {
                             return fin;
                         }
                     }
@@ -243,22 +393,29 @@ impl Moteur {
                     Err(TryRecvError::Disconnected) => return Fin::Voulue,
                 }
             }
+            if let Err(fin) = self.accuser(ligne).and_then(|()| self.avancer_image(ligne)) {
+                return fin;
+            }
         }
     }
 
-    fn traiter(&mut self, prise: &mut Prise, trame: Trame) -> Result<(), Fin> {
+    fn traiter(&mut self, ligne: &mut Ligne, trame: Trame) -> Result<(), Fin> {
         match trame {
             Trame::Text(texte) => match serde_json::from_str(&texte) {
-                Ok(Annonce::Bienvenue { presents }) => {
-                    for id in presents.iter().filter_map(|id| lire_id(id)) {
+                Ok(Annonce::Bienvenue { presents }) if !ligne.accueillie => {
+                    ligne.accueillie = true;
+                    for id in presents.iter().filter_map(|id| lire_id(id)).take(MEMBRES_MAX) {
                         let Ok((session, appel)) = Session::appeler(&self.acces.cle_privee, &self.partagee) else { continue };
-                        self.membres.insert(id, Membre { session, pseudo: None });
-                        poster(prise, id, &appel)?;
+                        self.membres.insert(id, Membre::new(session));
+                        ligne.poster(id, &appel)?;
                     }
                 }
                 Ok(Annonce::Arrivee { id }) => {
-                    if let (Some(id), Ok(session)) = (lire_id(&id), Session::attendre(&self.acces.cle_privee, &self.partagee)) {
-                        self.membres.insert(id, Membre { session, pseudo: None });
+                    let Some(id) = lire_id(&id) else { return Ok(()) };
+                    // Un relais malveillant pourrait glisser quelqu'un d'autre sous l'identifiant d'un membre présent.
+                    self.oublier(id);
+                    if self.membres.len() < MEMBRES_MAX && let Ok(session) = Session::attendre(&self.acces.cle_privee, &self.partagee) {
+                        self.membres.insert(id, Membre::new(session));
                     }
                 }
                 Ok(Annonce::Depart { id }) => {
@@ -266,11 +423,11 @@ impl Moteur {
                         self.oublier(id);
                     }
                 }
-                Err(_) => return Err(Fin::Coupure("Ce serveur n'est pas un relais aparte.".into())),
+                _ => return Err(Fin::Coupure("Ce serveur n'est pas un relais aparte.".into())),
             },
             Trame::Binary(octets) => {
                 let Some((id, chiffre)) = octets.split_first_chunk::<TAILLE_ID>() else { return Ok(()) };
-                self.dechiffrer(prise, *id, chiffre)?;
+                self.dechiffrer(ligne, *id, chiffre)?;
             }
             Trame::Close(_) => return Err(Fin::Coupure("Le relais a fermé la connexion.".into())),
             Trame::Ping(_) | Trame::Pong(_) | Trame::Frame(_) => {}
@@ -278,86 +435,230 @@ impl Moteur {
         Ok(())
     }
 
-    fn dechiffrer(&mut self, prise: &mut Prise, id: IdMembre, chiffre: &[u8]) -> Result<(), Fin> {
+    fn dechiffrer(&mut self, ligne: &mut Ligne, id: IdMembre, chiffre: &[u8]) -> Result<(), Fin> {
         let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
         match membre.session.recevoir(chiffre) {
             Ok(Recu::Poignee { reponse, ouverte }) => {
                 if let Some(reponse) = reponse {
-                    poster(prise, id, &reponse)?;
+                    if !ligne.poignees.prendre() {
+                        self.membres.remove(&id);
+                        return Ok(());
+                    }
+                    ligne.poster(id, &reponse)?;
                 }
                 if ouverte {
-                    let bonjour = Paquet::Bonjour { pseudo: self.acces.pseudo.clone() };
-                    envoyer(prise, id, membre, &bonjour)?;
+                    let bonjour = Paquet::Bonjour { pseudo: self.acces.pseudo.clone(), images: true };
+                    ligne.envoyer(id, membre, &bonjour)?;
                 }
             }
-            Ok(Recu::Paquet(paquet)) => {
-                let presente = membre.pseudo.is_some();
-                match paquet {
-                    Paquet::Bonjour { pseudo } => {
-                        let (Some(pseudo), Some(cle)) = (nettoyer_pseudo(&pseudo), membre.session.cle_distante()) else { return Ok(()) };
-                        membre.pseudo = Some(pseudo.clone());
-                        self.interface.dire(Evenement::Arrivee { id, cle, pseudo });
-                    }
-                    Paquet::Message { id: numero, texte } if presente => {
-                        envoyer(prise, id, membre, &Paquet::Recu { id: numero })?;
-                        self.interface.dire(Evenement::Message { de: id, id: numero, texte, chiffre: chiffre.to_vec() });
-                    }
-                    Paquet::Recu { id: numero } if presente => self.interface.dire(Evenement::Recu { id: numero }),
-                    Paquet::Effacer if presente => self.interface.dire(Evenement::Efface { par: id }),
-                    _ => {}
-                }
-            }
+            Ok(Recu::Paquet(paquet)) => self.recevoir(ligne, id, paquet, chiffre)?,
+            Ok(Recu::Inconnu) => {}
             // Sans poignée de main réussie, c'est un inconnu qui n'a pas le secret : on l'ignore.
-            Err(SessionRompue) if membre.pseudo.is_none() => {
-                self.membres.remove(&id);
+            // Sinon, seule sa session tombe : un membre ne doit pas pouvoir nous couper des autres.
+            Err(SessionRompue) => {
+                if self.membres.remove(&id).is_some_and(|m| m.cle.is_some()) {
+                    self.interface.dire(Evenement::Rompu { id });
+                }
             }
-            Err(SessionRompue) => return Err(Fin::Coupure("Une trame a été perdue ou modifiée en route.".into())),
         }
         Ok(())
     }
 
-    fn obeir(&mut self, prise: &mut Prise, ordre: Ordre) -> Result<(), Fin> {
+    fn recevoir(&mut self, ligne: &mut Ligne, id: IdMembre, paquet: Paquet, chiffre: &[u8]) -> Result<(), Fin> {
+        let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
+        if matches!(paquet, Paquet::Bonjour { .. } | Paquet::Message { .. } | Paquet::Effacer | Paquet::Image { indice: 0, .. }) && !membre.debit.prendre() {
+            if membre.cle.is_some() && !std::mem::replace(&mut membre.averti, true) {
+                self.interface.dire(Evenement::TropBavard { id });
+            }
+            return Ok(());
+        }
+        if let Paquet::Bonjour { pseudo, images } = paquet {
+            return self.saluer(ligne, id, &pseudo, images);
+        }
+        let Some(cle) = membre.cle else { return Ok(()) };
+        match paquet {
+            Paquet::Message { id: numero, texte } => {
+                membre.devoir(Paquet::Recu { id: numero });
+                self.interface.dire(Evenement::Message { de: id, id: numero, texte, chiffre: chiffre.to_vec() });
+            }
+            Paquet::Recu { id: numero } => self.interface.dire(Evenement::Recu { de: id, id: numero }),
+            Paquet::Effacer => {
+                if membre.images {
+                    membre.devoir(Paquet::Efface);
+                }
+                self.abandonner_images();
+                self.interface.dire(Evenement::Efface { par: id });
+            }
+            Paquet::Efface => {
+                self.a_effacer.remove(&cle);
+                self.interface.dire(Evenement::EffaceChez { cle });
+            }
+            Paquet::Image { id: numero, indice, taille, donnees } => self.assembler(id, numero, indice, taille as usize, &donnees, chiffre),
+            Paquet::Avance { id: numero, morceaux } => self.noter_avance(id, numero, morceaux),
+            Paquet::Bonjour { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn saluer(&mut self, ligne: &mut Ligne, id: IdMembre, pseudo: &str, images: bool) -> Result<(), Fin> {
+        let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
+        let (Some(pseudo), Some(cle)) = (nettoyer_pseudo(pseudo), membre.session.cle_distante()) else { return Ok(()) };
+        let premier = membre.cle.replace(cle).is_none();
+        membre.images = images;
+        if premier {
+            if self.a_effacer.contains(&cle) {
+                ligne.envoyer(id, membre, &Paquet::Effacer)?;
+                // Une ancienne version ne confirme jamais : un seul envoi, sinon chaque retour effacerait tout.
+                if !images {
+                    self.a_effacer.remove(&cle);
+                }
+            }
+            // Une seule session par clé : sinon, un membre affiché parti pourrait continuer à lire par l'ancienne.
+            self.membres.retain(|autre, m| *autre == id || m.cle != Some(cle));
+        }
+        self.interface.dire(Evenement::Arrivee { id, cle, pseudo });
+        Ok(())
+    }
+
+    fn assembler(&mut self, de: IdMembre, id: u64, indice: u32, taille: usize, donnees: &str, chiffre: &[u8]) {
+        let Some(membre) = self.membres.get_mut(&de) else { return };
+        if indice == 0 {
+            let acceptable = (1..=photo::TAILLE_MAX).contains(&taille);
+            membre.reception = acceptable.then(|| Reception { id, taille, morceaux: 0, octets: Zeroizing::new(Vec::with_capacity(taille)) });
+        }
+        let Some(reception) = membre.reception.as_mut().filter(|r| (r.id, r.taille, r.morceaux) == (id, taille, indice)) else { return };
+        let Some(morceau) = BASE64.decode(donnees).ok().filter(|m| m.len() == MORCEAU) else { return membre.reception = None };
+        let utile = MORCEAU.min(taille - reception.octets.len());
+        reception.octets.extend_from_slice(&morceau[..utile]);
+        reception.morceaux += 1;
+        let (arrives, total) = (reception.morceaux, morceaux(taille));
+        if arrives == total || arrives.is_multiple_of(PAS_ACCUSE) {
+            membre.devoir(Paquet::Avance { id, morceaux: arrives });
+        }
+        if arrives < total {
+            return self.interface.dire(Evenement::Transfert { de: Some(de), id, part: arrives as f32 / total as f32 });
+        }
+        let pixels = membre.reception.take().and_then(|r| photo::relire(&r.octets)).map(Arc::new);
+        self.interface.dire(Evenement::Image { de, id, pixels, chiffre: chiffre[..chiffre.len().min(256)].to_vec() });
+    }
+
+    fn noter_avance(&mut self, de: IdMembre, id: u64, arrives: u32) {
+        let Some(envoi) = self.envois.front_mut().filter(|e| e.id == id) else { return };
+        let total = morceaux(envoi.jpeg.len());
+        let Some(cible) = envoi.cibles.iter_mut().find(|c| c.id == de && c.arrives < arrives && arrives <= c.partis) else { return };
+        cible.arrives = arrives;
+        cible.vue = Instant::now();
+        if arrives == total {
+            self.interface.dire(Evenement::Recu { de, id });
+        }
+        let somme: u32 = envoi.cibles.iter().map(|c| c.arrives).sum();
+        self.interface.dire(Evenement::Transfert { de: None, id, part: somme as f32 / (total * envoi.cibles.len() as u32) as f32 });
+    }
+
+    /// Envoie ce que le débit permet de la première image en attente. Les messages passent entre les morceaux.
+    fn avancer_image(&mut self, ligne: &mut Ligne) -> Result<(), Fin> {
+        let Some(envoi) = self.envois.front() else { return Ok(()) };
+        let total = morceaux(envoi.jpeg.len());
+        let trainards: Vec<_> = envoi.cibles.iter().filter(|c| c.traine(total)).map(|c| c.id).collect();
+        // Il bloquerait de la même façon chacune des images qui attendent derrière celle-ci.
+        for envoi in &mut self.envois {
+            envoi.cibles.retain(|c| self.membres.contains_key(&c.id) && !trainards.contains(&c.id));
+        }
+        let Some(envoi) = self.envois.front_mut() else { return Ok(()) };
+        if envoi.cibles.iter().all(|c| c.arrives == total) {
+            // Ceux qui ont tout reçu sont déjà comptés : la barre de progression n'a plus lieu d'être.
+            self.interface.dire(Evenement::Transfert { de: None, id: envoi.id, part: 1.0 });
+            self.envois.pop_front();
+            return Ok(());
+        }
+        loop {
+            let mut parti = false;
+            for cible in envoi.cibles.iter_mut().filter(|c| c.partis < total && c.partis < c.arrives + FENETRE) {
+                let Some(membre) = self.membres.get_mut(&cible.id) else { continue };
+                if ligne.debit.reste() < TRAMES_HORS_IMAGES {
+                    return Ok(());
+                }
+                let debut = cible.partis as usize * MORCEAU;
+                let mut morceau = Zeroizing::new(envoi.jpeg[debut..envoi.jpeg.len().min(debut + MORCEAU)].to_vec());
+                morceau.resize(MORCEAU, 0);
+                let paquet = Paquet::Image { id: envoi.id, indice: cible.partis, taille: envoi.jpeg.len() as u32, donnees: BASE64.encode(&*morceau) };
+                ligne.envoyer(cible.id, membre, &paquet)?;
+                if cible.partis == 0 {
+                    cible.debut = Instant::now();
+                    cible.vue = cible.debut;
+                }
+                cible.partis += 1;
+                parti = true;
+            }
+            if !parti {
+                return Ok(());
+            }
+        }
+    }
+
+    fn accuser(&mut self, ligne: &mut Ligne) -> Result<(), Fin> {
+        for (id, membre) in &mut self.membres {
+            while ligne.debit.reste() >= 1.0 && let Some(du) = membre.dus.pop_front() {
+                ligne.envoyer(*id, membre, &du)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn abandonner_images(&mut self) {
+        self.envois.clear();
+        self.membres.values_mut().for_each(|membre| membre.reception = None);
+    }
+
+    fn obeir(&mut self, ligne: &mut Ligne, ordre: Ordre) -> Result<(), Fin> {
         match ordre {
             Ordre::Envoyer { id, texte } => {
-                let trames = self.diffuser(prise, &Paquet::Message { id, texte })?;
-                let destinataires = trames.len();
-                let chiffre = trames.into_iter().next().unwrap_or_default();
+                let (destinataires, chiffre) = self.diffuser(ligne, &Paquet::Message { id, texte })?;
                 self.interface.dire(Evenement::Parti { id, chiffre, destinataires });
             }
-            Ordre::Effacer => {
-                self.diffuser(prise, &Paquet::Effacer)?;
+            Ordre::Image { id, jpeg } => {
+                let cibles: Vec<_> = self
+                    .membres
+                    .iter()
+                    .filter(|(_, membre)| membre.cle.is_some() && membre.images)
+                    .map(|(id, _)| Cible { id: *id, partis: 0, arrives: 0, debut: Instant::now(), vue: Instant::now() })
+                    .collect();
+                self.interface.dire(Evenement::Parti { id, chiffre: Vec::new(), destinataires: cibles.iter().map(|c| c.id).collect() });
+                if !cibles.is_empty() && !jpeg.is_empty() {
+                    self.envois.push_back(Envoi { id, jpeg: jpeg.into(), cibles });
+                }
+            }
+            Ordre::Effacer { chez } => {
+                self.a_effacer.extend(chez);
+                self.abandonner_images();
+                self.diffuser(ligne, &Paquet::Effacer)?;
+                for membre in self.membres.values().filter(|m| !m.images) {
+                    membre.cle.map(|cle| self.a_effacer.remove(&cle));
+                }
             }
             Ordre::Pseudo(pseudo) => {
                 self.acces.pseudo = pseudo.clone();
-                self.diffuser(prise, &Paquet::Bonjour { pseudo })?;
+                self.diffuser(ligne, &Paquet::Bonjour { pseudo, images: true })?;
             }
         }
         Ok(())
     }
 
-    fn diffuser(&mut self, prise: &mut Prise, paquet: &Paquet) -> Result<Vec<Vec<u8>>, Fin> {
-        self.membres
-            .iter_mut()
-            .filter(|(_, membre)| membre.pseudo.is_some())
-            .map(|(id, membre)| envoyer(prise, *id, membre, paquet))
-            .collect()
+    /// Renvoie ceux à qui le paquet est parti, et l'une des trames chiffrées.
+    fn diffuser(&mut self, ligne: &mut Ligne, paquet: &Paquet) -> Result<(Vec<IdMembre>, Vec<u8>), Fin> {
+        let (mut destinataires, mut chiffre) = (Vec::new(), Vec::new());
+        for (id, membre) in self.membres.iter_mut().filter(|(_, membre)| membre.cle.is_some()) {
+            chiffre = ligne.envoyer(*id, membre, paquet)?;
+            destinataires.push(*id);
+        }
+        Ok((destinataires, chiffre))
     }
 
     fn oublier(&mut self, id: IdMembre) {
-        if self.membres.remove(&id).is_some_and(|m| m.pseudo.is_some()) {
+        if self.membres.remove(&id).is_some_and(|m| m.cle.is_some()) {
             self.interface.dire(Evenement::Depart { id });
         }
     }
-}
-
-fn envoyer(prise: &mut Prise, id: IdMembre, membre: &mut Membre, paquet: &Paquet) -> Result<Vec<u8>, Fin> {
-    let chiffre = membre.session.envoyer(paquet).map_err(|_| Fin::Coupure("Le chiffrement a échoué.".into()))?;
-    poster(prise, id, &chiffre)?;
-    Ok(chiffre)
-}
-
-fn poster(prise: &mut Prise, id: IdMembre, chiffre: &[u8]) -> Result<(), Fin> {
-    Ok(prise.send(Trame::Binary([&id[..], chiffre].concat().into()))?)
 }
 
 fn lire_id(texte: &str) -> Option<IdMembre> {
@@ -369,19 +670,6 @@ fn lire_id(texte: &str) -> Option<IdMembre> {
         *octet = u8::from_str_radix(std::str::from_utf8(paire).ok()?, 16).ok()?;
     }
     Some(id)
-}
-
-pub const PSEUDO_MAX: usize = 24;
-
-/// Retire les caractères invisibles, qui permettraient d'imiter le pseudo d'un autre.
-pub fn nettoyer_pseudo(pseudo: &str) -> Option<String> {
-    let propre: String = pseudo
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'))
-        .take(PSEUDO_MAX)
-        .collect();
-    let propre = propre.trim().to_owned();
-    (!propre.is_empty()).then_some(propre)
 }
 
 fn expliquer(erreur: &ErreurWs) -> String {

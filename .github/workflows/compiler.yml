@@ -1,0 +1,183 @@
+# Teste, compile pour Mac, Windows et Linux, puis lance chaque version sur une vraie machine de son système.
+# Le dossier à copier sur la clé est dans « aparte-cle », en bas de la page du passage.
+name: Compiler
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compiler-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  relais:
+    name: Tests du relais
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relais
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: relais/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --prod
+      - run: node --test
+
+  appli:
+    name: Tests de l'appli
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: relais/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Installer le relais, que les tests lancent pour de vrai
+        working-directory: relais
+        run: pnpm install --frozen-lockfile
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: appli
+      - name: Tests
+        working-directory: appli
+        run: cargo test --locked -- --test-threads=3
+
+  compiler:
+    name: Compiler ${{ matrix.systeme }}
+    needs: [relais, appli]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - systeme: mac
+            machine: macos-26
+            cibles: aarch64-apple-darwin x86_64-apple-darwin
+          - systeme: windows
+            machine: ubuntu-24.04
+            cibles: x86_64-pc-windows-gnu
+          - systeme: linux
+            machine: ubuntu-24.04
+            cibles: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Installer Rust et ses cibles
+        env:
+          CIBLES: ${{ matrix.cibles }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          xargs rustup target add <<< "$CIBLES"
+      - name: Installer mingw-w64
+        if: matrix.systeme == 'windows'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - name: Installer Zig et cargo-zigbuild
+        if: matrix.systeme == 'linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --only-binary=:all: cargo-zigbuild==0.25.1 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: appli
+          key: ${{ matrix.systeme }}
+      - name: Compiler
+        env:
+          SYSTEME: ${{ matrix.systeme }}
+        run: ./fabriquer.sh "$SYSTEME"
+      # Les artefacts perdent le droit d'exécution : l'archive le garde.
+      - run: tar -cf "$RUNNER_TEMP/${{ matrix.systeme }}.tar" -C sortie/APARTE .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: partie-${{ matrix.systeme }}
+          path: ${{ runner.temp }}/${{ matrix.systeme }}.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  assembler:
+    name: Assembler la clé
+    needs: compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: partie-*
+          merge-multiple: true
+      - name: Réunir les trois systèmes
+        run: |
+          mkdir APARTE
+          for partie in mac windows linux; do tar -xf "$partie.tar" -C APARTE; done
+          (cd APARTE && find . -type f -print0 | sort -z | xargs -0 sha256sum) | tee sommes.txt
+          mv sommes.txt APARTE/SHA256SUMS
+          zip -qry aparte-cle.zip APARTE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aparte-cle
+          path: aparte-cle.zip
+          if-no-files-found: error
+
+  essayer:
+    name: Lancer sur ${{ matrix.machine }}
+    needs: assembler
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [windows-2025, windows-2022, ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-15-intel]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aparte-cle
+      - run: unzip -q aparte-cle.zip
+      - name: Installer un écran virtuel
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+      - name: L'appli démarre et reste ouverte
+        run: |
+          cd APARTE
+          case "$RUNNER_OS" in
+            Windows) ./aparte.exe > ../journal.txt 2>&1 & ;;
+            macOS) ./aparte.app/Contents/MacOS/aparte > ../journal.txt 2>&1 & ;;
+            Linux) xvfb-run -a sh ./aparte-linux.sh > ../journal.txt 2>&1 & ;;
+          esac
+          appli=$!
+          sleep 20
+          if ! kill -0 "$appli" 2>/dev/null; then
+            cat ../journal.txt
+            echo "::error::aparte s'est fermé tout seul"
+            exit 1
+          fi
+          cat ../journal.txt
+          kill "$appli"

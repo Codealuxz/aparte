@@ -2,6 +2,7 @@
   "name": "aparte-relais",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "start": "node serveur.js",

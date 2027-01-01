@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame, Image, ImageSource,
-    Key, Margin, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, Role, include_image, pos2, vec2,
+    Key, Margin, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, ViewportCommand, WidgetInfo, Role, include_image, pos2, vec2,
 };
+use eframe::egui::text_edit::{TextEditOutput, TextEditState};
 
 pub const NOIR: Color32 = Color32::BLACK;
 pub const ETEINT: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
@@ -69,6 +70,36 @@ pub fn reduire_animations(ctx: &egui::Context, reduire: bool) {
     ctx.all_styles_mut(|style| style.animation_time = if reduire { 0.0 } else { DUREE });
 }
 
+/// Demande au système de masquer la fenêtre dans les captures, les partages d'écran et l'historique visuel de Windows.
+pub fn refuser_captures(ctx: &egui::Context, refuser: bool) {
+    ctx.send_viewport_cmd(ViewportCommand::ContentProtected(refuser));
+}
+
+/// egui garde en clair l'historique d'annulation de chaque champ, même celui d'un mot de passe, et le rend au champ suivant
+/// qui porte le même nom : Ctrl+Z sur l'écran verrouillé retapait le code.
+pub fn sans_historique(ui: &Ui, mut sortie: TextEditOutput) -> Response {
+    let reponse = sortie.response.response;
+    sortie.state.clear_undoer();
+    sortie.state.store(ui.ctx(), reponse.id);
+    reponse
+}
+
+pub fn oublier_historique(ctx: &egui::Context, champ: egui::Id) {
+    if let Some(mut etat) = TextEditState::load(ctx, champ) {
+        etat.clear_undoer();
+        etat.store(ctx, champ);
+    }
+}
+
+pub fn oublier_tous_les_champs(ctx: &egui::Context) {
+    ctx.data_mut(|memoire| memoire.remove_by_type::<TextEditState>());
+}
+
+/// Fenêtre cachée, egui ne rend la mémoire graphique qu'au dessin suivant : on en demande un tout de suite.
+pub fn liberer_images(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+}
+
 /// Décélération naturelle : rapide au départ, douce à l'arrivée.
 pub fn adoucir(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
@@ -89,6 +120,9 @@ pub mod icone {
         fermer => "x.svg",
         bruler => "flame.svg",
         verifie => "badge-check.svg",
+        image => "image.svg",
+        dossier => "folder.svg",
+        retour => "arrow-left.svg",
     }
 }
 
@@ -196,17 +230,15 @@ impl Champ<'_> {
             ui.spacing_mut().item_spacing.y = 2.0;
             let etiquette = ui.label(egui::RichText::new(self.libelle).font(mono(13.0)).color(GRIS));
             let champ = if self.lignes > 1 { TextEdit::multiline(valeur) } else { TextEdit::singleline(valeur) };
-            let reponse = champ
+            let sortie = champ
                 .password(self.secret)
                 .char_limit(self.max)
                 .font(mono(if self.lignes > 1 { 13.0 } else { 15.0 }))
                 .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 7)))
                 .desired_width(ui.available_width())
                 .desired_rows(self.lignes)
-                .show(ui)
-                .response
-                .response
-                .labelled_by(etiquette.id);
+                .show(ui);
+            let reponse = sans_historique(ui, sortie).labelled_by(etiquette.id);
             souligner(ui.ctx(), ui.painter(), reponse.rect, &reponse, TRAIT);
             reponse
         })

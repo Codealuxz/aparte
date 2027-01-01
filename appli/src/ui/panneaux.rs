@@ -1,19 +1,28 @@
-//! Les fenêtres par-dessus la conversation : inviter, réglages, brûler.
+//! Les fenêtres par-dessus la conversation : inviter, réglages, images, brûler.
 
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Frame, Id, Layout, Margin, Modal, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, text::LayoutJob, vec2};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::entree::CHOIX;
+use super::entree::{CHOIX, CODE_FACILE};
+use super::images::{Images, Vue, agrandir};
 use super::matrice::peindre_empreinte;
+use super::presse::copier_un_moment;
 use super::theme::*;
 use crate::adresse::Adresse;
-use crate::coffre::{CODE_MIN, Coffre, hasard};
-use crate::reseau::nettoyer_pseudo;
+use crate::coffre::{CODE_MIN, Coffre, code_trop_facile, hasard};
+use crate::photo::Photo;
+use crate::pseudo::{choisir_pseudo, nettoyer_pseudo};
 use crate::salon::{Invitation, verifier_relais};
 
-const DUREE_PRESSE_PAPIERS: Duration = Duration::from_secs(60);
+const AIDE_CAPTURES: &str = if cfg!(windows) {
+    "Windows affiche du noir à la place, y compris dans son historique d'écran."
+} else if cfg!(target_os = "macos") {
+    "Demandé à macOS, mais les versions récentes laissent certaines applis passer outre."
+} else {
+    "Sans effet sur la plupart des Linux."
+};
 
 pub enum Suite {
     Rester,
@@ -21,6 +30,7 @@ pub enum Suite {
     Pseudo,
     Reconnecter,
     Bruler,
+    Image(Photo),
     /// La confiance accordée à cette clé vient de changer.
     Confiance([u8; 32]),
 }
@@ -30,6 +40,8 @@ pub enum Panneau {
     Reglages(Box<Reglages>),
     Bruler,
     Membre(Membre),
+    Images(Box<Images>),
+    Agrandie(Vue),
 }
 
 /// La fiche d'un membre : son adresse, et de quoi la vérifier.
@@ -88,9 +100,13 @@ impl Panneau {
         Self::Membre(Membre { cle, pseudo: pseudo.to_owned(), usurpe, recue: String::new(), erreur: None, copie_a: None })
     }
 
-    pub fn montrer(&mut self, ui: &mut Ui, coffre: &mut Coffre) -> Suite {
+    /// `destinataires` et `lisible` ne servent qu'aux images : à qui elles iront, et si la fenêtre est au premier plan.
+    pub fn montrer(&mut self, ui: &mut Ui, coffre: &mut Coffre, destinataires: usize, lisible: bool) -> Suite {
+        if let Self::Agrandie(vue) = self {
+            return agrandir(ui, vue, lisible);
+        }
         let ecran = ui.ctx().content_rect().size();
-        let largeur = (ecran.x - 72.0).min(460.0);
+        let largeur = (ecran.x - 72.0).min(if matches!(self, Self::Images(_)) { 560.0 } else { 460.0 });
         let ouverture = ui.ctx().animate_bool_with_time(Id::unique("panneau").with(std::mem::discriminant(self)), true, ui.style().animation_time);
         let hauteur_max = ecran.y - 180.0;
         let fenetre = Modal::new(Id::unique("panneau"))
@@ -120,6 +136,8 @@ impl Panneau {
                         Self::Reglages(reglages) => reglages.montrer(ui, coffre),
                         Self::Bruler => bruler(ui),
                         Self::Membre(membre) => membre.montrer(ui, coffre),
+                        Self::Images(images) => images.montrer(ui, destinataires, lisible),
+                        Self::Agrandie(_) => Suite::Rester,
                     };
                     if !matches!(demande, Suite::Rester) {
                         suite = demande;
@@ -135,6 +153,7 @@ impl Panneau {
             Self::Inviter { .. } => "Inviter",
             Self::Reglages(_) => "Réglages",
             Self::Bruler => "Brûler la conversation",
+            Self::Images(_) | Self::Agrandie(_) => "Envoyer une image",
             Self::Membre(membre) if membre.cle == coffre.contenu.cle_publique => "Ton adresse",
             Self::Membre(membre) => &membre.pseudo,
         }
@@ -158,27 +177,14 @@ fn inviter(ui: &mut Ui, texte: &str, copie_a: &mut Option<Instant>) -> Suite {
     if copie {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
-    let libelle = if copie { "Copiée, effacée dans 1 min" } else { "Copier l'invitation" };
+    if copie_a.is_some() {
+        paragraphe(ui, "Elle s'efface du presse-papiers dans une minute, ou quand tu verrouilles. Si tu retires la clé avant, elle y reste.", GRIS);
+    }
+    let libelle = if copie { "Invitation copiée" } else { "Copier l'invitation" };
     if Bouton::new(libelle, Genre::Principal).montrer(ui).clicked() && copier_un_moment(texte.to_owned()) {
         *copie_a = Some(Instant::now());
     }
     Suite::Rester
-}
-
-/// Retire l'invitation du presse-papiers au bout d'une minute, sauf si autre chose y a été copié.
-fn copier_un_moment(texte: String) -> bool {
-    let texte = Zeroizing::new(texte);
-    let Ok(mut presse) = arboard::Clipboard::new() else { return false };
-    if presse.set_text(texte.as_str()).is_err() {
-        return false;
-    }
-    std::thread::spawn(move || {
-        std::thread::sleep(DUREE_PRESSE_PAPIERS);
-        if presse.get_text().is_ok_and(|actuel| actuel == *texte) {
-            let _ = presse.clear();
-        }
-    });
-    true
 }
 
 /// Le signe et l'adresse entière, par groupes : un groupe sur deux est gris pour ne pas perdre sa ligne.
@@ -273,13 +279,17 @@ impl Membre {
 
     fn accorder(&mut self, coffre: &mut Coffre, verifie: bool) -> Suite {
         let avant = coffre.contenu.connus.clone();
-        coffre.contenu.retenir(self.cle, &self.pseudo, Some(verifie));
+        if verifie {
+            coffre.contenu.retenir(self.cle, &self.pseudo, Some(true));
+        } else {
+            coffre.contenu.douter(&self.cle);
+        }
         if let Err(erreur) = coffre.enregistrer() {
             coffre.contenu.connus = avant;
             self.erreur = Some(erreur.to_string());
             return Suite::Rester;
         }
-        self.usurpe &= !verifie;
+        self.usurpe = coffre.contenu.usurpe(&self.cle, &self.pseudo);
         self.recue.clear();
         self.erreur = None;
         Suite::Confiance(self.cle)
@@ -309,8 +319,12 @@ impl Reglages {
 
         let pseudo = Champ { libelle: "Pseudo", max: 24, ..Default::default() }.montrer(ui, &mut self.pseudo);
         let change = nettoyer_pseudo(&self.pseudo).filter(|p| *p != coffre.contenu.pseudo);
+        let reserve = change.as_deref().and_then(|p| choisir_pseudo(p).err());
         let demande = Bouton::new("Changer le pseudo", Genre::Discret).encadre().actif(change.is_some()).montrer(ui).clicked();
-        if let (Some(nouveau), true) = (change, demande || entree_pressee(ui, &pseudo)) {
+        let demande = demande || entree_pressee(ui, &pseudo);
+        if let (Some(erreur), true) = (reserve, demande) {
+            self.note = Some((Rubrique::Pseudo, Err(erreur.into())));
+        } else if let (Some(nouveau), true) = (change, demande) {
             let ancien = std::mem::replace(&mut coffre.contenu.pseudo, nouveau);
             match coffre.enregistrer() {
                 Ok(()) => {
@@ -331,10 +345,14 @@ impl Reglages {
         bouton_copier_adresse(ui, &coffre.contenu.cle_publique, Genre::Discret, &mut self.adresse_copiee_a);
 
         rubrique(ui, "Affichage");
-        let avant = (coffre.contenu.brouiller_en_arriere_plan, coffre.contenu.animations_reduites);
+        let avant = (coffre.contenu.brouiller_en_arriere_plan, coffre.contenu.captures_permises, coffre.contenu.animations_reduites);
+        let mut refuser = !coffre.contenu.captures_permises;
+        bascule(ui, &mut refuser, "Bloquer les captures d'écran", AIDE_CAPTURES);
+        coffre.contenu.captures_permises = !refuser;
         bascule(ui, &mut coffre.contenu.brouiller_en_arriere_plan, "Brouiller les messages en arrière-plan", "Ils redeviennent illisibles dès que tu passes sur une autre fenêtre.");
         bascule(ui, &mut coffre.contenu.animations_reduites, "Réduire les animations", "Les messages s'affichent directement en clair.");
-        if avant != (coffre.contenu.brouiller_en_arriere_plan, coffre.contenu.animations_reduites) {
+        if avant != (coffre.contenu.brouiller_en_arriere_plan, coffre.contenu.captures_permises, coffre.contenu.animations_reduites) {
+            refuser_captures(ui.ctx(), refuser);
             reduire_animations(ui.ctx(), coffre.contenu.animations_reduites);
             self.note = coffre.enregistrer().err().map(|e| (Rubrique::Affichage, Err(e.to_string())));
         }
@@ -371,6 +389,9 @@ impl Reglages {
     fn changer_code(&mut self, coffre: &mut Coffre) -> Result<&'static str, String> {
         if self.nouveau.chars().count() < CODE_MIN {
             return Err(format!("Le nouveau code doit faire au moins {CODE_MIN} caractères."));
+        }
+        if code_trop_facile(&self.nouveau) {
+            return Err(CODE_FACILE.into());
         }
         if self.nouveau != self.confirmation {
             return Err("Les deux nouveaux codes sont différents.".into());

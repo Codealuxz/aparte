@@ -1,7 +1,9 @@
 pub mod conversation;
 pub mod entree;
+pub mod images;
 pub mod matrice;
 pub mod panneaux;
+pub mod presse;
 pub mod theme;
 
 use std::path::PathBuf;
@@ -11,6 +13,8 @@ use eframe::egui;
 use conversation::{Conversation, Sortie};
 use entree::{Creation, Deverrouillage};
 use matrice::Matrice;
+
+use crate::coffre::Coffre;
 
 pub enum Ecran {
     /// Problème qui empêche de démarrer : titre, explication.
@@ -30,6 +34,8 @@ impl Appli {
     /// `surveiller` ferme l'appli quand la clé est retirée.
     pub fn new(ctx: &egui::Context, coffre: PathBuf, surveiller: bool) -> Self {
         theme::installer(ctx);
+        theme::refuser_captures(ctx, true);
+        Coffre::recuperer(&coffre);
         let ecran = if coffre.exists() {
             Ecran::Deverrouillage(Box::new(Deverrouillage::new(coffre.clone(), None)))
         } else {
@@ -52,8 +58,12 @@ impl Appli {
     }
 
     fn changer(&mut self, ctx: &egui::Context, suivant: Ecran) {
+        theme::oublier_tous_les_champs(ctx);
+        presse::vider();
+        theme::refuser_captures(ctx, !matches!(&suivant, Ecran::Conversation(c) if c.coffre.contenu.captures_permises));
         self.ecran = suivant;
         ctx.memory_mut(|memoire| memoire.stop_text_input());
+        theme::liberer_images(ctx);
         ctx.request_repaint();
     }
 
@@ -95,6 +105,10 @@ impl eframe::App for Appli {
         if let Some(suivant) = suivant {
             self.changer(ui.ctx(), suivant);
         }
+    }
+
+    fn on_exit(&mut self) {
+        presse::vider();
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {

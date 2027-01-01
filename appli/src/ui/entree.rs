@@ -9,11 +9,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::matrice::{Activite, Matrice, brasser, peindre_octet};
 use super::theme::*;
-use crate::coffre::{CODE_MIN, Coffre, Contenu, ErreurCoffre, hasard};
-use crate::reseau::nettoyer_pseudo;
+use crate::coffre::{CODE_MIN, Coffre, Contenu, ErreurCoffre, code_trop_facile, hasard};
+use crate::pseudo::choisir_pseudo;
 use crate::salon::{Invitation, verifier_relais};
 use crate::session::nouvelle_identite;
 
+pub const CODE_FACILE: &str = "Trop facile à deviner. Prends plusieurs mots au hasard.";
 pub const RELAIS_PAR_DEFAUT: &str = "wss://aparte.codealuxz.fr";
 const DUREE_REFUS: f64 = 0.5;
 const HAUTEUR_LIGNE: f32 = 36.0;
@@ -22,11 +23,12 @@ const CASES_FIGEES: usize = 12;
 
 type Attente = Receiver<Result<Coffre, ErreurCoffre>>;
 
-fn en_fond(ui: &Ui, travail: impl FnOnce() -> Result<Coffre, ErreurCoffre> + Send + 'static) -> Attente {
+/// Fait un travail long sans figer la fenêtre.
+pub fn en_fond<T: Send + 'static>(ui: &Ui, travail: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (emetteur, attente) = mpsc::channel();
     let ctx = ui.ctx().clone();
     std::thread::spawn(move || {
-        // L'écran a pu être fermé pendant le calcul : le coffre est alors simplement jeté.
+        // L'écran a pu être fermé pendant le calcul : le résultat est alors simplement jeté.
         let _ = emetteur.send(travail());
         ctx.request_repaint();
     });
@@ -124,7 +126,7 @@ impl Creation {
             match &self.erreur {
                 Some(erreur) => avertissement(ui, erreur, ROUGE),
                 None if occupe => paragraphe(ui, "Chiffrement de la clé.", GRIS),
-                None => paragraphe(ui, self.aide(), GRIS),
+                None => paragraphe(ui, &self.aide(), GRIS),
             }
             ui.add_space(14.0);
             let libelle = if self.etape == Etape::Acces { "Préparer la clé" } else { "Continuer" };
@@ -137,15 +139,19 @@ impl Creation {
         None
     }
 
-    fn aide(&self) -> &'static str {
-        match self.etape {
+    fn aide(&self) -> String {
+        if self.etape == Etape::Acces && self.mode == 1 && let Ok(invitation) = Invitation::lire(&self.invitation) {
+            return format!("Ce salon passe par {}, choisi par la personne qui t'invite. Ce serveur verra ton adresse IP, pas tes messages.", invitation.relais);
+        }
+        let aide = match self.etape {
             Etape::Pseudo => "Clé neuve. Choisis le nom que les autres verront.",
             Etape::Code => "8 caractères minimum, plusieurs mots au hasard de préférence. Oublié, il ne se récupère pas.",
             Etape::Encore => "Le même code, pour être sûr.",
             Etape::Salon => "Crée un salon, ou rejoins celui de quelqu'un.",
             Etape::Acces if self.mode == 0 => "Le serveur qui fait passer les messages. Il ne peut pas les lire.",
             Etape::Acces => "Colle le texte qui commence par «\u{a0}aparte-\u{a0}».",
-        }
+        };
+        aide.to_owned()
     }
 
     /// Une ligne « nom, valeur ». Renvoie vrai quand on valide avec Entrée.
@@ -239,10 +245,13 @@ impl Creation {
 
     fn probleme(&self) -> Option<String> {
         match self.etape {
-            Etape::Pseudo => nettoyer_pseudo(&self.pseudo).is_none().then(|| "Il faut un pseudo.".into()),
+            Etape::Pseudo => choisir_pseudo(&self.pseudo).err().map(Into::into),
             Etape::Code => {
                 let longueur = self.code.chars().count();
-                (longueur < CODE_MIN).then(|| format!("Trop court : {longueur} sur {CODE_MIN} caractères."))
+                if longueur < CODE_MIN {
+                    return Some(format!("Trop court : {longueur} sur {CODE_MIN} caractères."));
+                }
+                code_trop_facile(&self.code).then(|| CODE_FACILE.into())
             }
             Etape::Encore => (self.code != self.confirmation).then(|| "Les deux codes sont différents.".into()),
             Etape::Salon => None,
@@ -271,22 +280,10 @@ impl Creation {
                 Err(erreur) => return self.erreur = Some(erreur.into()),
             }
         };
-        let Some(pseudo) = nettoyer_pseudo(&self.pseudo) else { return };
+        let Ok(pseudo) = choisir_pseudo(&self.pseudo) else { return };
         let (chemin, code) = (self.chemin.clone(), Zeroizing::new(self.code.clone()));
         self.attente = Some(en_fond(ui, move || {
-            let (cle_privee, cle_publique) = nouvelle_identite()?;
-            let contenu = Contenu {
-                pseudo,
-                cle_privee,
-                cle_publique,
-                secret_salon,
-                relais,
-                connus: Vec::new(),
-                inviteur,
-                animations_reduites: false,
-                brouiller_en_arriere_plan: true,
-            };
-            Coffre::creer(&chemin, &code, contenu)
+            Coffre::creer(&chemin, &code, Contenu::nouveau(pseudo, nouvelle_identite()?, secret_salon, relais, inviteur))
         }));
     }
 }
@@ -384,15 +381,14 @@ fn poser_ligne(ui: &mut Ui, nom: &str, active: bool, atteinte: bool) -> (Rect, R
 fn champ_ligne(ui: &mut Ui, place: Rect, valeur: &mut String, nom: &str, max: usize) -> Response {
     let reponse = ui
         .scope_builder(UiBuilder::new().max_rect(place), |ui| {
-            TextEdit::singleline(valeur)
+            let sortie = TextEdit::singleline(valeur)
                 .id_salt(nom)
                 .char_limit(max)
                 .font(mono(16.0))
                 .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 8)))
                 .desired_width(place.width())
-                .show(ui)
-                .response
-                .response
+                .show(ui);
+            sans_historique(ui, sortie)
         })
         .inner;
     reponse.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, nom));
@@ -406,7 +402,7 @@ fn champ_code(ui: &mut Ui, place: Rect, code: &mut String, nom: &str, actif: boo
         .scope_builder(UiBuilder::new().max_rect(place), |ui| {
             ui.visuals_mut().text_cursor.stroke = Stroke::NONE;
             ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
-            TextEdit::singleline(code)
+            let sortie = TextEdit::singleline(code)
                 .id_salt(nom)
                 .password(true)
                 .char_limit(128)
@@ -415,9 +411,8 @@ fn champ_code(ui: &mut Ui, place: Rect, code: &mut String, nom: &str, actif: boo
                 .text_color(Color32::TRANSPARENT)
                 .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 8)))
                 .desired_width(place.width())
-                .show(ui)
-                .response
-                .response
+                .show(ui);
+            sans_historique(ui, sortie)
         })
         .inner;
     reponse.widget_info(|| WidgetInfo::labeled(Role::TextInput, actif, nom));

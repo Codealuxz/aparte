@@ -1,35 +1,20 @@
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+mod commun;
 
-use aparte::coffre::{Coffre, Contenu, ErreurCoffre};
-use aparte::emplacement::dossier_de;
-use aparte::reseau::{Acces, Evenement, Lien, Ordre, Reseau, nettoyer_pseudo};
 use aparte::adresse::Adresse;
+use aparte::coffre::{Coffre, Contenu, ErreurCoffre, code_trop_facile};
+use aparte::emplacement::dossier_de;
+use aparte::reseau::{Evenement, Lien, Ordre};
 use aparte::salon::{Invitation, cle_partagee, identifiant, verifier_relais};
-use aparte::session::{Paquet, Recu, Session, nouvelle_identite};
-
-fn contenu() -> Contenu {
-    let (cle_privee, cle_publique) = nouvelle_identite().unwrap();
-    Contenu {
-        pseudo: "Élodie".into(),
-        cle_privee,
-        cle_publique,
-        secret_salon: [7; 32],
-        relais: "wss://relais.exemple.fr".into(),
-        connus: vec![],
-        inviteur: None,
-        animations_reduites: false,
-        brouiller_en_arriere_plan: true,
-    }
-}
+use aparte::session::{MORCEAU, Paquet, Recu, Session, nouvelle_identite};
+use base64::Engine;
+use commun::{CODE, Relais, arrive, attendre, connecte, contenu, entrer};
 
 #[test]
 fn coffre_ouvre_refuse_et_change_de_code() {
     let dossier = tempfile::tempdir().unwrap();
     let chemin = dossier.path().join("coffre.aparte");
-    let mut coffre = Coffre::creer(&chemin, "pluie-d'été-42", contenu()).unwrap();
-    assert_eq!(Coffre::creer(&chemin, "autre-code", contenu()).err(), Some(ErreurCoffre::DejaPresent));
+    let mut coffre = Coffre::creer(&chemin, "pluie-d'été-42", contenu("Élodie")).unwrap();
+    assert_eq!(Coffre::creer(&chemin, "autre-code", contenu("Élodie")).err(), Some(ErreurCoffre::DejaPresent));
 
     let octets = std::fs::read(&chemin).unwrap();
     for secret in [&b"lodie"[..], b"relais.exemple", &[7; 16]] {
@@ -51,7 +36,7 @@ fn coffre_abime_ou_trafique() {
     std::fs::write(&chemin, b"").unwrap();
     assert_eq!(Coffre::ouvrir(&chemin, "x").err(), Some(ErreurCoffre::Abime));
     std::fs::remove_file(&chemin).unwrap();
-    Coffre::creer(&chemin, "bon-code-1", contenu()).unwrap();
+    Coffre::creer(&chemin, "bon-code-1", contenu("Élodie")).unwrap();
 
     let sain = std::fs::read(&chemin).unwrap();
     let mut gourmand = sain.clone();
@@ -88,13 +73,6 @@ fn relais_chiffre_obligatoire_hors_reseau_local() {
 }
 
 #[test]
-fn pseudo_nettoye() {
-    assert_eq!(nettoyer_pseudo("  Norman\u{200B}\n ").as_deref(), Some("Norman"));
-    assert_eq!(nettoyer_pseudo(" \u{202E} "), None);
-    assert_eq!(nettoyer_pseudo(&"é".repeat(80)).unwrap().chars().count(), 24);
-}
-
-#[test]
 fn dossier_de_la_cle() {
     let mac = dossier_de("/Volumes/CLE/aparte.app/Contents/MacOS/aparte".as_ref()).unwrap();
     assert_eq!(mac, std::path::Path::new("/Volumes/CLE"));
@@ -103,7 +81,7 @@ fn dossier_de_la_cle() {
 
 #[test]
 fn session_complete_puis_trame_modifiee() {
-    let (alice, bob) = (contenu(), contenu());
+    let (alice, bob) = (contenu("Élodie"), contenu("Élodie"));
     let partagee = cle_partagee(&[7; 32]);
     let (mut a, appel) = Session::appeler(&alice.cle_privee, &partagee).unwrap();
     let mut b = Session::attendre(&bob.cle_privee, &partagee).unwrap();
@@ -123,49 +101,59 @@ fn session_complete_puis_trame_modifiee() {
 }
 
 #[test]
+fn un_morceau_d_image_tient_dans_une_trame_du_relais() {
+    let (alice, bob) = (contenu("Alice"), contenu("Bob"));
+    let partagee = cle_partagee(&[7; 32]);
+    let (mut a, appel) = Session::appeler(&alice.cle_privee, &partagee).unwrap();
+    let mut b = Session::attendre(&bob.cle_privee, &partagee).unwrap();
+    let Recu::Poignee { reponse: Some(deux), .. } = b.recevoir(&appel).unwrap() else { panic!() };
+    a.recevoir(&deux).unwrap();
+    let donnees = base64::engine::general_purpose::STANDARD.encode(vec![255; MORCEAU]);
+    let trame = a.envoyer(&Paquet::Image { id: u64::MAX, indice: u32::MAX, taille: u32::MAX, donnees }).unwrap();
+    assert!(trame.len() + 8 <= 40 * 1024, "{} octets", trame.len());
+}
+
+#[test]
+fn codes_faciles_refuses() {
+    for facile in ["12345678", "aaaaaaaaaaaa", "password1", "azertyuiop", "20102010", "aparte2027", "abcdefgh"] {
+        assert!(code_trop_facile(facile), "{facile}");
+    }
+    for bon in [commun::CODE, "canal lumiere portail", "h7!kQz2-vR"] {
+        assert!(!code_trop_facile(bon), "{bon}");
+    }
+}
+
+#[test]
+fn coffre_interrompu_pendant_le_remplacement() {
+    let dossier = tempfile::tempdir().unwrap();
+    let chemin = dossier.path().join("coffre.aparte");
+    Coffre::creer(&chemin, commun::CODE, contenu("Élodie")).unwrap();
+    std::fs::rename(&chemin, dossier.path().join("coffre.nouveau")).unwrap();
+    Coffre::recuperer(&chemin);
+    assert_eq!(Coffre::ouvrir(&chemin, commun::CODE).unwrap().contenu.pseudo, "Élodie");
+    // Un coffre présent n'est jamais remplacé par une copie.
+    std::fs::write(dossier.path().join("coffre.nouveau"), b"APARTE1\0 autre chose").unwrap();
+    Coffre::recuperer(&chemin);
+    assert!(Coffre::ouvrir(&chemin, commun::CODE).is_ok());
+}
+
+#[test]
+fn creer_n_ecrase_pas_une_copie_encore_bonne() {
+    let dossier = tempfile::tempdir().unwrap();
+    let chemin = dossier.path().join("coffre.aparte");
+    Coffre::creer(&chemin, CODE, contenu("Norman")).unwrap();
+    let copie = chemin.with_extension("nouveau");
+    std::fs::rename(&chemin, &copie).unwrap();
+    assert_eq!(Coffre::creer(&chemin, CODE, contenu("Intrus")).err(), Some(ErreurCoffre::DejaPresent));
+    Coffre::recuperer(&chemin);
+    assert_eq!(Coffre::ouvrir(&chemin, CODE).unwrap().contenu.pseudo, "Norman");
+}
+
+#[test]
 fn sans_le_secret_pas_de_poignee() {
-    let (alice, espion) = (contenu(), contenu());
+    let (alice, espion) = (contenu("Élodie"), contenu("Élodie"));
     let (_, appel) = Session::appeler(&espion.cle_privee, &cle_partagee(&[8; 32])).unwrap();
     assert!(Session::attendre(&alice.cle_privee, &cle_partagee(&[7; 32])).unwrap().recevoir(&appel).is_err());
-}
-
-struct Relais(Child, String);
-
-impl Relais {
-    fn lancer(port: u16) -> Self {
-        let mut processus = Command::new("node")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../relais/serveur.js"))
-            .envs([("PORT", port.to_string()), ("HOTE", "127.0.0.1".into())])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        BufReader::new(processus.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
-        Self(processus, format!("ws://127.0.0.1:{port}"))
-    }
-}
-
-impl Drop for Relais {
-    fn drop(&mut self) {
-        self.0.kill().unwrap();
-        self.0.wait().unwrap();
-    }
-}
-
-fn entrer(relais: &str, pseudo: &str, secret: [u8; 32]) -> (Reseau, [u8; 32]) {
-    let identite = contenu();
-    let acces = Acces { relais: relais.into(), secret: secret.into(), cle_privee: identite.cle_privee.into(), pseudo: pseudo.into() };
-    (Reseau::demarrer(acces, || {}), identite.cle_publique)
-}
-
-fn attendre<T>(reseau: &Reseau, voulu: impl Fn(&Evenement) -> Option<T>) -> T {
-    let limite = Instant::now() + Duration::from_secs(10);
-    loop {
-        let reste = limite.saturating_duration_since(Instant::now());
-        let evenement = reseau.evenements.recv_timeout(reste).expect("événement jamais arrivé");
-        if let Some(trouve) = voulu(&evenement) {
-            return trouve;
-        }
-    }
 }
 
 #[test]
@@ -184,17 +172,13 @@ fn conversation_a_trois_en_ligne() {
 
 fn conversation_a_trois(relais: &str, secret: [u8; 32]) {
     let (alice, cle_alice) = entrer(relais, "Alice", secret);
-    attendre(&alice, |e| (*e == Evenement::Lien(Lien::Connecte)).then_some(()));
+    connecte(&alice);
     let (bob, _) = entrer(relais, "Bob", secret);
-    let arrive = |nom: &'static str| move |e: &Evenement| match e {
-        Evenement::Arrivee { cle, pseudo, id } if pseudo == nom => Some((*id, *cle)),
-        _ => None,
-    };
-    attendre(&alice, arrive("Bob"));
+    let (bob_vu, _) = attendre(&alice, arrive("Bob"));
     assert_eq!(attendre(&bob, arrive("Alice")).1, cle_alice);
     let (espion, _) = entrer(relais, "Espion", [4; 32]);
     let (chloe, _) = entrer(relais, "Chloé", secret);
-    attendre(&alice, arrive("Chloé"));
+    let (chloe_vue, _) = attendre(&alice, arrive("Chloé"));
     attendre(&bob, arrive("Chloé"));
 
     alice.ordonner(Ordre::Envoyer { id: 42, texte: "Rendez-vous à l'écluse, 21 h".into() });
@@ -206,17 +190,24 @@ fn conversation_a_trois(relais: &str, secret: [u8; 32]) {
         assert_eq!(texte, "Rendez-vous à l'écluse, 21 h");
     }
     let partis = attendre(&alice, |e| match e {
-        Evenement::Parti { id: 42, destinataires, .. } => Some(*destinataires),
+        Evenement::Parti { id: 42, destinataires, .. } => Some(destinataires.clone()),
         _ => None,
     });
-    assert_eq!(partis, 2);
-    attendre(&alice, |e| (*e == Evenement::Recu { id: 42 }).then_some(()));
-    attendre(&alice, |e| (*e == Evenement::Recu { id: 42 }).then_some(()));
+    let accuse = |e: &Evenement| match e {
+        Evenement::Recu { de, id: 42 } => Some(*de),
+        _ => None,
+    };
+    let (mut attendus, mut partis, mut recus) = (vec![bob_vu, chloe_vue], partis, vec![attendre(&alice, accuse), attendre(&alice, accuse)]);
+    for liste in [&mut attendus, &mut partis, &mut recus] {
+        liste.sort();
+    }
+    assert_eq!((&partis, &recus), (&attendus, &attendus));
 
     bob.ordonner(Ordre::Pseudo("Robert".into()));
     attendre(&alice, arrive("Robert"));
-    chloe.ordonner(Ordre::Effacer);
+    chloe.ordonner(Ordre::Effacer { chez: vec![cle_alice] });
     attendre(&alice, |e| matches!(e, Evenement::Efface { .. }).then_some(()));
+    attendre(&chloe, |e| (*e == Evenement::EffaceChez { cle: cle_alice }).then_some(()));
     drop(bob);
     attendre(&alice, |e| matches!(e, Evenement::Depart { .. }).then_some(()));
     assert!(espion.evenements.try_iter().all(|e| matches!(e, Evenement::Lien(_))), "l'espion a vu quelque chose");
@@ -228,11 +219,11 @@ fn reprise_apres_coupure_du_relais() {
     let relais = Relais::lancer(18788);
     let adresse = relais.1.clone();
     let (alice, _) = entrer(&adresse, "Alice", [5; 32]);
-    attendre(&alice, |e| (*e == Evenement::Lien(Lien::Connecte)).then_some(()));
+    connecte(&alice);
     drop(relais);
     attendre(&alice, |e| matches!(e, Evenement::Lien(Lien::Coupe { .. })).then_some(()));
     let _relais = Relais::lancer(18788);
-    attendre(&alice, |e| (*e == Evenement::Lien(Lien::Connecte)).then_some(()));
+    connecte(&alice);
 }
 
 #[test]
@@ -259,9 +250,11 @@ fn adresse_aller_retour_et_fautes() {
 
 #[test]
 fn ancien_coffre_encore_lisible() {
-    let mut json = serde_json::to_value(contenu()).unwrap();
+    let mut json = serde_json::to_value(contenu("Élodie")).unwrap();
     json["connus"] = serde_json::json!([{ "cle": vec![3u8; 32], "pseudo": "Zina" }]);
-    json.as_object_mut().unwrap().remove("inviteur");
+    for recent in ["inviteur", "captures_permises"] {
+        json.as_object_mut().unwrap().remove(recent);
+    }
     let relu: Contenu = serde_json::from_value(json).unwrap();
     assert!(!relu.verifie(&[3; 32]) && relu.inviteur.is_none());
 }

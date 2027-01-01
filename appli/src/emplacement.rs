@@ -24,6 +24,16 @@ pub fn copie_isolee(executable: &Path) -> bool {
     executable.components().any(|c| c.as_os_str() == "AppTranslocation")
 }
 
+/// Après un plantage, le système peut écrire toute la mémoire de l'appli sur l'ordinateur, clés et messages compris.
+pub fn interdire_vidage_memoire() {
+    #[cfg(unix)]
+    {
+        let aucun = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY : la structure est valide pendant tout l'appel, et un refus laisse simplement le réglage du système.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &aucun) };
+    }
+}
+
 /// Ferme l'appli dès que le coffre disparaît, donc dès que la clé est retirée.
 pub fn fermer_si_retiree(coffre: PathBuf) {
     #[cfg(unix)]

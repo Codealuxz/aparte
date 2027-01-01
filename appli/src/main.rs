@@ -1,10 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use aparte::emplacement::{NOM_COFFRE, copie_isolee, dossier_de};
+use aparte::emplacement::{NOM_COFFRE, copie_isolee, dossier_de, interdire_vidage_memoire};
 use aparte::ui::Appli;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    interdire_vidage_memoire();
     // Sous Linux, le script de lancement donne le vrai chemin quand il doit passer par le chargeur du système.
     let executable = match std::env::var_os("APARTE_EXECUTABLE") {
         Some(chemin) if cfg!(target_os = "linux") => Ok(chemin.into()),

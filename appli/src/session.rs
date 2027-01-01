@@ -11,13 +11,26 @@ const PROTOCOLE: &str = "Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s";
 const PALIER_BOURRAGE: usize = 256;
 const TAILLE_MAX_NOISE: usize = 65535;
 pub const TEXTE_MAX: usize = 4000;
+/// Un morceau d'image, avant chiffrement : avec son habillage, il tient dans les 40 Kio que le relais accepte.
+pub const MORCEAU: usize = 28 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Paquet {
-    Bonjour { pseudo: String },
+    Bonjour {
+        pseudo: String,
+        /// Absent des premières versions : elles coupent le lien devant un paquet qu'elles ne connaissent pas.
+        #[serde(default)]
+        images: bool,
+    },
     Message { id: u64, texte: String },
     Recu { id: u64 },
     Effacer,
+    /// La conversation a bien été effacée ici.
+    Efface,
+    /// Un morceau d'image. Tous font la même longueur, le dernier est complété par des zéros.
+    Image { id: u64, indice: u32, taille: u32, donnees: String },
+    /// Nombre de morceaux arrivés : sans cet accusé, l'expéditeur attend.
+    Avance { id: u64, morceaux: u32 },
 }
 
 #[derive(Debug)]
@@ -43,6 +56,8 @@ pub enum Recu {
     /// La poignée de main avance : réponse éventuelle à renvoyer.
     Poignee { reponse: Option<Vec<u8>>, ouverte: bool },
     Paquet(Paquet),
+    /// Authentique, mais écrit par une version plus récente.
+    Inconnu,
 }
 
 /// Génère l'identité d'un membre : clé privée, clé publique.
@@ -71,7 +86,7 @@ impl Session {
             Etape::Rompue => Err(SessionRompue),
             Etape::Ouverte(transport) => {
                 let taille = transport.read_message(trame, &mut tampon)?;
-                Ok(Recu::Paquet(debourrer(&tampon[..taille])?))
+                Ok(debourrer(&tampon[..taille]).map_or(Recu::Inconnu, Recu::Paquet))
             }
             Etape::Poignee(poignee) => {
                 poignee.read_message(trame, &mut tampon)?;
@@ -128,8 +143,7 @@ fn bourrer(paquet: &Paquet) -> Result<zeroize::Zeroizing<Vec<u8>>, SessionRompue
     Ok(clair)
 }
 
-fn debourrer(clair: &[u8]) -> Result<Paquet, SessionRompue> {
-    let (taille, reste) = clair.split_first_chunk::<4>().ok_or(SessionRompue)?;
-    let json = reste.get(..u32::from_le_bytes(*taille) as usize).ok_or(SessionRompue)?;
-    serde_json::from_slice(json).map_err(|_| SessionRompue)
+fn debourrer(clair: &[u8]) -> Option<Paquet> {
+    let (taille, reste) = clair.split_first_chunk::<4>()?;
+    serde_json::from_slice(reste.get(..u32::from_le_bytes(*taille) as usize)?).ok()
 }
