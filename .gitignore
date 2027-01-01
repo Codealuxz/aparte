@@ -1,0 +1,6 @@
+node_modules/
+target/
+sortie/
+*.aparte
+.env
+.DS_Store

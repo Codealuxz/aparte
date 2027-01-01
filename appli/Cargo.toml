@@ -1,0 +1,54 @@
+[package]
+name = "aparte"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "aparte"
+
+[[bin]]
+name = "aparte"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+base64 = "0.22"
+chacha20poly1305 = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wgpu", "wayland", "x11"] }
+egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+getrandom = "0.4"
+hkdf = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+snow = "0.10"
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+bech32 = "0.12.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+resvg = "0.51"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
