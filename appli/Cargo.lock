@@ -222,7 +222,7 @@ checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
 
 [[package]]
 name = "aparte"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "argon2",
@@ -237,6 +237,9 @@ dependencies = [
  "hkdf",
  "image",
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "resvg 0.51.0",
  "rustls",
  "serde",
@@ -248,6 +251,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-security",
  "url",
+ "windows-sys 0.61.2",
  "zeroize",
  "zxcvbn",
 ]

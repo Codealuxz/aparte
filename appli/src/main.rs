@@ -1,11 +1,15 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use aparte::emplacement::{NOM_COFFRE, copie_isolee, dossier_de, interdire_vidage_memoire};
-use aparte::ui::Appli;
-use eframe::egui;
+use aparte::ui::barre::INTEGREE;
+use aparte::ui::{Appli, tenir_a_l_ecran};
+use eframe::egui::{self, Vec2, vec2};
+
+const TAILLE: Vec2 = vec2(980.0, if INTEGREE { 640.0 } else { 720.0 });
 
 fn main() -> eframe::Result {
     interdire_vidage_memoire();
+    aparte::son::activer();
     // Sous Linux, le script de lancement donne le vrai chemin quand il doit passer par le chargeur du système.
     let executable = match std::env::var_os("APARTE_EXECUTABLE") {
         Some(chemin) if cfg!(target_os = "linux") => Ok(chemin.into()),
@@ -18,7 +22,8 @@ fn main() -> eframe::Result {
             .with_title("aparte")
             .with_app_id("aparte")
             .with_icon(icone)
-            .with_inner_size([980.0, 720.0])
+            .with_decorations(!INTEGREE)
+            .with_inner_size(TAILLE)
             .with_min_inner_size([360.0, 480.0])
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
@@ -32,14 +37,15 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
+            tenir_a_l_ecran(ctx, TAILLE);
             Ok(Box::new(match executable.as_deref().map(|e| (copie_isolee(e), dossier_de(e))) {
                 Ok((false, Some(dossier))) => Appli::new(ctx, dossier.join(NOM_COFFRE), true),
                 Ok((true, _)) => Appli::bloquee(
                     ctx,
-                    "macOS a isolé l'appli",
-                    "Elle a été téléchargée, donc macOS en lance une copie qui ne voit pas la clé. Ferme-la, glisse aparte.app sur la clé avec le Finder, puis relance-la depuis la clé.".into(),
+                    "macOS isolated the app",
+                    "It was downloaded, so macOS is running a copy that can't see your drive. Quit it, drag aparte.app onto the drive with Finder, then open it from there.".into(),
                 ),
-                _ => Appli::bloquee(ctx, "Clé introuvable", "Impossible de savoir d'où l'appli a été lancée. Relance-la directement depuis la clé.".into()),
+                _ => Appli::bloquee(ctx, "Drive not found", "Can't tell where the app was opened from. Open it straight from the drive.".into()),
             }))
         }),
     )

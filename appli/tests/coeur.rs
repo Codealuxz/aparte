@@ -1,7 +1,7 @@
 mod commun;
 
 use aparte::adresse::Adresse;
-use aparte::coffre::{Coffre, Contenu, ErreurCoffre, code_trop_facile};
+use aparte::coffre::{Coffre, ErreurCoffre, code_trop_facile};
 use aparte::emplacement::dossier_de;
 use aparte::reseau::{Evenement, Lien, Ordre};
 use aparte::salon::{Invitation, cle_partagee, identifiant, verifier_relais};
@@ -51,7 +51,7 @@ fn coffre_abime_ou_trafique() {
 
 #[test]
 fn invitation_aller_retour_et_refus() {
-    let texte = Invitation { secret: [9; 32], inviteur: Adresse([5; 20]), relais: "wss://relais.exemple.fr".into() }.ecrire();
+    let texte = Invitation { secret: [9; 32], inviteur: Adresse([5; 20]), relais: "wss://relais.exemple.fr".into(), nom: None }.ecrire();
     let (debut, fin) = texte.split_at(20);
     let relue = Invitation::lire(&format!("  {debut}\n {fin} ")).unwrap();
     assert_eq!((relue.secret, relue.inviteur, relue.relais.as_str()), ([9; 32], Adresse([5; 20]), "wss://relais.exemple.fr"));
@@ -91,8 +91,8 @@ fn session_complete_puis_trame_modifiee() {
     assert_eq!(a.cle_distante(), Some(bob.cle_publique));
     assert_eq!(b.cle_distante(), Some(alice.cle_publique));
 
-    let court = a.envoyer(&Paquet::Message { id: 1, texte: "oui".into() }).unwrap();
-    let long = a.envoyer(&Paquet::Message { id: 2, texte: "é".repeat(80) }).unwrap();
+    let court = a.envoyer(&Paquet::Message { id: 1, texte: "oui".into(), reponse: None }).unwrap();
+    let long = a.envoyer(&Paquet::Message { id: 2, texte: "é".repeat(80), reponse: None }).unwrap();
     assert_eq!(court.len(), long.len(), "la taille trahit le contenu");
     assert!(matches!(b.recevoir(&court), Ok(Recu::Paquet(Paquet::Message { id: 1, .. }))));
     let mut modifiee = long;
@@ -181,7 +181,7 @@ fn conversation_a_trois(relais: &str, secret: [u8; 32]) {
     let (chloe_vue, _) = attendre(&alice, arrive("Chloé"));
     attendre(&bob, arrive("Chloé"));
 
-    alice.ordonner(Ordre::Envoyer { id: 42, texte: "Rendez-vous à l'écluse, 21 h".into() });
+    alice.ordonner(Ordre::Envoyer { id: 42, texte: "Rendez-vous à l'écluse, 21 h".into(), reponse: None });
     for membre in [&bob, &chloe] {
         let texte = attendre(membre, |e| match e {
             Evenement::Message { id: 42, texte, .. } => Some(texte.clone()),
@@ -249,12 +249,27 @@ fn adresse_aller_retour_et_fautes() {
 }
 
 #[test]
-fn ancien_coffre_encore_lisible() {
-    let mut json = serde_json::to_value(contenu("Élodie")).unwrap();
-    json["connus"] = serde_json::json!([{ "cle": vec![3u8; 32], "pseudo": "Zina" }]);
-    for recent in ["inviteur", "captures_permises"] {
-        json.as_object_mut().unwrap().remove(recent);
+fn une_invitation_donne_le_nom_du_groupe() {
+    let invitation = |nom: Option<&str>| Invitation { secret: [9; 32], inviteur: Adresse([5; 20]), relais: "wss://relais.exemple.fr".into(), nom: nom.map(Into::into) };
+    for nom in [None, Some("Canal"), Some("É"), Some("日本語日本語日本語日本語日本語日本語日本語日本語")] {
+        let relue = Invitation::lire(&invitation(nom).ecrire()).unwrap();
+        assert_eq!((relue.nom.as_deref(), relue.relais.as_str(), relue.secret), (nom, "wss://relais.exemple.fr", [9; 32]), "{nom:?}");
     }
-    let relu: Contenu = serde_json::from_value(json).unwrap();
-    assert!(!relu.verifie(&[3; 32]) && relu.inviteur.is_none());
+    // Sans nom, le texte reste celui que la 1.1 sait lire.
+    let ancien = invitation(None).ecrire();
+    assert!(invitation(Some("Canal")).ecrire().len() > ancien.len());
+}
+
+#[test]
+fn deux_groupes_n_ont_jamais_le_meme_nom() {
+    let mut contenu = contenu("Élodie");
+    for attendu in ["Canal", "Canal 2", "Canal 3"] {
+        let nom = contenu.nom_libre("Canal");
+        assert_eq!(nom, attendu);
+        contenu.groupes.push(commun::groupe(&nom, 1));
+    }
+    assert_eq!(contenu.nom_libre("canal"), "canal 4");
+    contenu.groupes.push(commun::groupe(&"W".repeat(24), 2));
+    let long = contenu.nom_libre(&"W".repeat(24));
+    assert!(long.chars().count() <= 24 && long.ends_with(" 2"), "{long}");
 }

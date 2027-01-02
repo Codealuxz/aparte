@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::photo;
 use crate::pseudo::nettoyer_pseudo;
 use crate::salon;
-use crate::session::{MORCEAU, Paquet, Recu, Session, SessionRompue};
+use crate::session::{MORCEAU, Paquet, Recu, Reference, Session, SessionRompue};
 
 const DELAI_CONNEXION: Duration = Duration::from_secs(8);
 const ATTENTE_LECTURE: Duration = Duration::from_millis(40);
@@ -47,6 +47,8 @@ const POIGNEES_PAR_SECONDE: f32 = 4.0;
 const FENETRE: u32 = 6;
 const PAS_ACCUSE: u32 = 3;
 const DUS_MAX: usize = 64;
+/// Suppressions redites à ceux qui reviennent. Au-delà, les plus anciennes sont oubliées.
+pub const SUPPRESSIONS_MAX: usize = 200;
 /// Sans nouvelles d'un membre, ou s'il traîne trop, son image est abandonnée pour ne pas bloquer celles des autres.
 const PATIENCE_IMAGE: Duration = Duration::from_secs(30);
 const DUREE_IMAGE: Duration = Duration::from_secs(180);
@@ -62,10 +64,14 @@ pub struct Acces {
 }
 
 pub enum Ordre {
-    Envoyer { id: u64, texte: String },
+    Envoyer { id: u64, texte: String, reponse: Option<Reference> },
     Image { id: u64, jpeg: Vec<u8> },
     /// Les clés de tous ceux qui ont pu lire la conversation. Les absents recevront l'ordre à leur retour.
     Effacer { chez: Vec<[u8; 32]> },
+    /// Un de ses propres messages. Redit à chaque membre qui revient, tant que l'appli reste ouverte.
+    Supprimer { id: u64 },
+    /// L'utilisateur est en train d'écrire.
+    Ecrit,
     Pseudo(String),
 }
 
@@ -84,7 +90,7 @@ pub enum Evenement {
     /// Ce membre a envoyé une trame illisible : sa session est fermée, pas celles des autres.
     Rompu { id: IdMembre },
     TropBavard { id: IdMembre },
-    Message { de: IdMembre, id: u64, texte: String, chiffre: Vec<u8> },
+    Message { de: IdMembre, id: u64, texte: String, reponse: Option<Reference>, chiffre: Vec<u8> },
     Parti { id: u64, chiffre: Vec<u8>, destinataires: Vec<IdMembre> },
     Recu { de: IdMembre, id: u64 },
     /// Une image avance, de 0 à 1. `de` est vide pour une image que l'utilisateur envoie.
@@ -93,6 +99,9 @@ pub enum Evenement {
     Image { de: IdMembre, id: u64, pixels: Option<Arc<ColorImage>>, chiffre: Vec<u8> },
     Efface { par: IdMembre },
     EffaceChez { cle: [u8; 32] },
+    Supprime { par: IdMembre, ids: Vec<u64> },
+    SupprimeChez { cle: [u8; 32], ids: Vec<u64> },
+    Ecrit { par: IdMembre },
 }
 
 /// Le lien se ferme tout seul quand cette poignée est détruite.
@@ -119,6 +128,7 @@ impl Reseau {
                 membres: HashMap::new(),
                 envois: VecDeque::new(),
                 a_effacer: HashSet::new(),
+                supprimes: VecDeque::new(),
             }
             .tourner()
         });
@@ -185,6 +195,7 @@ struct Membre {
     /// Vide tant qu'il n'a pas dit bonjour : rien ne lui est envoyé et rien n'est accepté de lui.
     cle: Option<[u8; 32]>,
     images: bool,
+    gestes: bool,
     debit: Debit,
     averti: bool,
     dus: VecDeque<Paquet>,
@@ -202,7 +213,7 @@ impl Membre {
 
     fn new(session: Session) -> Self {
         let debit = Debit::new(MESSAGES_RESERVE, MESSAGES_PAR_SECONDE);
-        Self { session, cle: None, images: false, debit, averti: false, dus: VecDeque::new(), reception: None }
+        Self { session, cle: None, images: false, gestes: false, debit, averti: false, dus: VecDeque::new(), reception: None }
     }
 }
 
@@ -275,7 +286,7 @@ impl Ligne {
     }
 
     fn envoyer(&mut self, id: IdMembre, membre: &mut Membre, paquet: &Paquet) -> Result<Vec<u8>, Fin> {
-        let chiffre = membre.session.envoyer(paquet).map_err(|_| Fin::Coupure("Le chiffrement a échoué.".into()))?;
+        let chiffre = membre.session.envoyer(paquet).map_err(|_| Fin::Coupure("Encryption failed.".into()))?;
         self.poster(id, &chiffre)?;
         Ok(chiffre)
     }
@@ -289,6 +300,7 @@ struct Moteur {
     membres: HashMap<IdMembre, Membre>,
     envois: VecDeque<Envoi>,
     a_effacer: HashSet<[u8; 32]>,
+    supprimes: VecDeque<u64>,
 }
 
 impl Moteur {
@@ -336,8 +348,10 @@ impl Moteur {
         loop {
             match self.ordres.recv_timeout(echeance.saturating_duration_since(Instant::now())) {
                 Ok(Ordre::Pseudo(pseudo)) => self.acces.pseudo = pseudo,
-                Ok(Ordre::Effacer { chez }) => self.a_effacer.extend(chez),
+                Ok(Ordre::Effacer { chez }) => self.retenir_brulage(chez),
+                Ok(Ordre::Supprimer { id }) => self.retenir_suppression(id),
                 Ok(Ordre::Envoyer { id, .. } | Ordre::Image { id, .. }) => self.interface.dire(Evenement::Parti { id, chiffre: Vec::new(), destinataires: Vec::new() }),
+                Ok(Ordre::Ecrit) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => return true,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             }
@@ -346,12 +360,12 @@ impl Moteur {
 
     fn connecter(&self) -> Result<Prise, String> {
         let adresse = format!("{}/salon/{}", self.acces.relais, salon::identifiant(&self.acces.secret));
-        let url = Url::parse(&adresse).map_err(|_| "Adresse du relais illisible.".to_owned())?;
-        let cibles = url.socket_addrs(|| None).map_err(|_| "Relais introuvable. Vérifie ta connexion internet.".to_owned())?;
+        let url = Url::parse(&adresse).map_err(|_| "The relay address isn't valid.".to_owned())?;
+        let cibles = url.socket_addrs(|| None).map_err(|_| "Can't find the relay. Check your internet connection.".to_owned())?;
         let flux = cibles
             .iter()
             .find_map(|cible| TcpStream::connect_timeout(cible, DELAI_CONNEXION).ok())
-            .ok_or("Le relais ne répond pas.")?;
+            .ok_or("The relay isn't responding.")?;
         let regler = |lecture| flux.set_read_timeout(Some(lecture)).and_then(|()| flux.set_write_timeout(Some(DELAI_CONNEXION)));
         regler(DELAI_CONNEXION).map_err(|e| e.to_string())?;
         flux.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -360,7 +374,7 @@ impl Moteur {
         let reglages = WebSocketConfig::default().max_message_size(Some(TAILLE_MAX_TRAME)).max_frame_size(Some(TAILLE_MAX_TRAME));
         let (prise, _) = tungstenite::client_tls_with_config(adresse, copie, Some(reglages), None).map_err(|e| match e {
             HandshakeError::Failure(erreur) => expliquer(&erreur),
-            HandshakeError::Interrupted(_) => "Le relais met trop de temps à répondre.".to_owned(),
+            HandshakeError::Interrupted(_) => "The relay is taking too long to respond.".to_owned(),
         })?;
         regler(ATTENTE_LECTURE).map_err(|e| e.to_string())?;
         Ok(prise)
@@ -380,7 +394,7 @@ impl Moteur {
                 Err(erreur) => return erreur.into(),
             }
             if dernier_signe.elapsed() > SILENCE_MAX {
-                return Fin::Coupure("Le relais ne répond plus.".into());
+                return Fin::Coupure("The relay stopped responding.".into());
             }
             loop {
                 match self.ordres.try_recv() {
@@ -423,13 +437,13 @@ impl Moteur {
                         self.oublier(id);
                     }
                 }
-                _ => return Err(Fin::Coupure("Ce serveur n'est pas un relais aparte.".into())),
+                _ => return Err(Fin::Coupure("This server isn't an aparte relay.".into())),
             },
             Trame::Binary(octets) => {
                 let Some((id, chiffre)) = octets.split_first_chunk::<TAILLE_ID>() else { return Ok(()) };
                 self.dechiffrer(ligne, *id, chiffre)?;
             }
-            Trame::Close(_) => return Err(Fin::Coupure("Le relais a fermé la connexion.".into())),
+            Trame::Close(_) => return Err(Fin::Coupure("The relay closed the connection.".into())),
             Trame::Ping(_) | Trame::Pong(_) | Trame::Frame(_) => {}
         }
         Ok(())
@@ -447,7 +461,7 @@ impl Moteur {
                     ligne.poster(id, &reponse)?;
                 }
                 if ouverte {
-                    let bonjour = Paquet::Bonjour { pseudo: self.acces.pseudo.clone(), images: true };
+                    let bonjour = bonjour(&self.acces.pseudo);
                     ligne.envoyer(id, membre, &bonjour)?;
                 }
             }
@@ -466,20 +480,20 @@ impl Moteur {
 
     fn recevoir(&mut self, ligne: &mut Ligne, id: IdMembre, paquet: Paquet, chiffre: &[u8]) -> Result<(), Fin> {
         let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
-        if matches!(paquet, Paquet::Bonjour { .. } | Paquet::Message { .. } | Paquet::Effacer | Paquet::Image { indice: 0, .. }) && !membre.debit.prendre() {
+        if matches!(paquet, Paquet::Bonjour { .. } | Paquet::Message { .. } | Paquet::Effacer | Paquet::Supprimer { .. } | Paquet::Ecrit | Paquet::Image { indice: 0, .. }) && !membre.debit.prendre() {
             if membre.cle.is_some() && !std::mem::replace(&mut membre.averti, true) {
                 self.interface.dire(Evenement::TropBavard { id });
             }
             return Ok(());
         }
-        if let Paquet::Bonjour { pseudo, images } = paquet {
-            return self.saluer(ligne, id, &pseudo, images);
+        if let Paquet::Bonjour { pseudo, images, gestes } = paquet {
+            return self.saluer(ligne, id, &pseudo, images, gestes);
         }
         let Some(cle) = membre.cle else { return Ok(()) };
         match paquet {
-            Paquet::Message { id: numero, texte } => {
+            Paquet::Message { id: numero, texte, reponse } => {
                 membre.devoir(Paquet::Recu { id: numero });
-                self.interface.dire(Evenement::Message { de: id, id: numero, texte, chiffre: chiffre.to_vec() });
+                self.interface.dire(Evenement::Message { de: id, id: numero, texte, reponse, chiffre: chiffre.to_vec() });
             }
             Paquet::Recu { id: numero } => self.interface.dire(Evenement::Recu { de: id, id: numero }),
             Paquet::Effacer => {
@@ -495,16 +509,26 @@ impl Moteur {
             }
             Paquet::Image { id: numero, indice, taille, donnees } => self.assembler(id, numero, indice, taille as usize, &donnees, chiffre),
             Paquet::Avance { id: numero, morceaux } => self.noter_avance(id, numero, morceaux),
+            Paquet::Supprimer { mut ids } => {
+                ids.truncate(SUPPRESSIONS_MAX);
+                if membre.reception.as_ref().is_some_and(|r| ids.contains(&r.id)) {
+                    membre.reception = None;
+                }
+                membre.devoir(Paquet::Supprimes { ids: ids.clone() });
+                self.interface.dire(Evenement::Supprime { par: id, ids });
+            }
+            Paquet::Ecrit => self.interface.dire(Evenement::Ecrit { par: id }),
+            Paquet::Supprimes { ids } => self.interface.dire(Evenement::SupprimeChez { cle, ids }),
             Paquet::Bonjour { .. } => {}
         }
         Ok(())
     }
 
-    fn saluer(&mut self, ligne: &mut Ligne, id: IdMembre, pseudo: &str, images: bool) -> Result<(), Fin> {
+    fn saluer(&mut self, ligne: &mut Ligne, id: IdMembre, pseudo: &str, images: bool, gestes: bool) -> Result<(), Fin> {
         let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
         let (Some(pseudo), Some(cle)) = (nettoyer_pseudo(pseudo), membre.session.cle_distante()) else { return Ok(()) };
         let premier = membre.cle.replace(cle).is_none();
-        membre.images = images;
+        (membre.images, membre.gestes) = (images, gestes);
         if premier {
             if self.a_effacer.contains(&cle) {
                 ligne.envoyer(id, membre, &Paquet::Effacer)?;
@@ -512,6 +536,9 @@ impl Moteur {
                 if !images {
                     self.a_effacer.remove(&cle);
                 }
+            }
+            if gestes && !self.supprimes.is_empty() {
+                ligne.envoyer(id, membre, &Paquet::Supprimer { ids: self.supprimes.iter().copied().collect() })?;
             }
             // Une seule session par clé : sinon, un membre affiché parti pourrait continuer à lire par l'ancienne.
             self.membres.retain(|autre, m| *autre == id || m.cle != Some(cle));
@@ -612,8 +639,8 @@ impl Moteur {
 
     fn obeir(&mut self, ligne: &mut Ligne, ordre: Ordre) -> Result<(), Fin> {
         match ordre {
-            Ordre::Envoyer { id, texte } => {
-                let (destinataires, chiffre) = self.diffuser(ligne, &Paquet::Message { id, texte })?;
+            Ordre::Envoyer { id, texte, reponse } => {
+                let (destinataires, chiffre) = self.diffuser(ligne, &Paquet::Message { id, texte, reponse })?;
                 self.interface.dire(Evenement::Parti { id, chiffre, destinataires });
             }
             Ordre::Image { id, jpeg } => {
@@ -629,19 +656,46 @@ impl Moteur {
                 }
             }
             Ordre::Effacer { chez } => {
-                self.a_effacer.extend(chez);
+                self.retenir_brulage(chez);
                 self.abandonner_images();
                 self.diffuser(ligne, &Paquet::Effacer)?;
                 for membre in self.membres.values().filter(|m| !m.images) {
                     membre.cle.map(|cle| self.a_effacer.remove(&cle));
                 }
             }
+            Ordre::Supprimer { id } => {
+                self.retenir_suppression(id);
+                self.envois.retain(|envoi| envoi.id != id);
+                self.gesticuler(ligne, &Paquet::Supprimer { ids: vec![id] })?;
+            }
+            Ordre::Ecrit => self.gesticuler(ligne, &Paquet::Ecrit)?,
             Ordre::Pseudo(pseudo) => {
-                self.acces.pseudo = pseudo.clone();
-                self.diffuser(ligne, &Paquet::Bonjour { pseudo, images: true })?;
+                self.diffuser(ligne, &bonjour(&pseudo))?;
+                self.acces.pseudo = pseudo;
             }
         }
         Ok(())
+    }
+
+    /// Une ancienne version ne saurait pas quoi faire de ce paquet.
+    fn gesticuler(&mut self, ligne: &mut Ligne, paquet: &Paquet) -> Result<(), Fin> {
+        for (id, membre) in self.membres.iter_mut().filter(|(_, membre)| membre.cle.is_some() && membre.gestes) {
+            ligne.envoyer(*id, membre, paquet)?;
+        }
+        Ok(())
+    }
+
+    /// Tout sera effacé chez ceux qui ont pu lire : redire chaque suppression n'apporterait plus rien.
+    fn retenir_brulage(&mut self, chez: Vec<[u8; 32]>) {
+        self.a_effacer.extend(chez);
+        self.supprimes.clear();
+    }
+
+    fn retenir_suppression(&mut self, id: u64) {
+        if self.supprimes.len() >= SUPPRESSIONS_MAX {
+            self.supprimes.pop_front();
+        }
+        self.supprimes.push_back(id);
     }
 
     /// Renvoie ceux à qui le paquet est parti, et l'une des trames chiffrées.
@@ -661,6 +715,10 @@ impl Moteur {
     }
 }
 
+fn bonjour(pseudo: &str) -> Paquet {
+    Paquet::Bonjour { pseudo: pseudo.to_owned(), images: true, gestes: true }
+}
+
 fn lire_id(texte: &str) -> Option<IdMembre> {
     if texte.len() != TAILLE_ID * 2 || !texte.is_ascii() {
         return None;
@@ -675,15 +733,15 @@ fn lire_id(texte: &str) -> Option<IdMembre> {
 fn expliquer(erreur: &ErreurWs) -> String {
     match erreur {
         ErreurWs::Http(reponse) => match reponse.status().as_u16() {
-            409 => "Le salon est plein.".into(),
-            429 => "Trop de connexions depuis ce réseau. Réessaie dans un instant.".into(),
-            404 => "Ce serveur n'est pas un relais aparte.".into(),
-            code => format!("Le relais a refusé la connexion (erreur {code})."),
+            409 => "This group is full.".into(),
+            429 => "Too many connections from this network. Try again in a moment.".into(),
+            404 => "This server isn't an aparte relay.".into(),
+            code => format!("The relay refused the connection (error {code})."),
         },
-        ErreurWs::Tls(_) => "Le certificat du relais n'est pas valide. Ce réseau intercepte peut-être les connexions.".into(),
+        ErreurWs::Tls(_) => "The relay's certificate isn't valid. This network may be intercepting connections.".into(),
         ErreurWs::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            "Le certificat du relais n'est pas valide. Ce réseau intercepte peut-être les connexions.".into()
+            "The relay's certificate isn't valid. This network may be intercepting connections.".into()
         }
-        _ => "La connexion au relais a été coupée.".into(),
+        _ => "The connection to the relay was lost.".into(),
     }
 }

@@ -6,8 +6,9 @@ use unicode_security::GeneralSecurityProfile;
 use unicode_security::confusable_detection::skeleton;
 
 pub const PSEUDO_MAX: usize = 24;
-/// Le fil écrit « moi » devant les messages de l'utilisateur.
-const RESERVE: &str = "moi";
+/// Le fil écrit « Me » devant les messages de l'utilisateur, « moi » avant la 1.2, et « @everyone » prévient tout le groupe.
+const MOI: [&str; 2] = ["me", "moi"];
+pub const TOUS: &str = "everyone";
 
 /// Ne garde que ce qui se voit : lettres et chiffres de toutes les langues, ponctuation simple, emojis. Les coches et les
 /// symboles de leur famille sont retirés : « Bob ✔ » passerait pour une adresse vérifiée.
@@ -22,14 +23,23 @@ pub fn nettoyer_pseudo(pseudo: &str) -> Option<String> {
     propre.chars().any(char::is_alphanumeric).then_some(propre)
 }
 
+/// Le nom d'un groupe arrive dans une invitation : mêmes règles que pour un pseudo.
+pub fn nettoyer_nom(nom: &str) -> Option<String> {
+    nettoyer_pseudo(nom)
+}
+
 /// Pour le pseudo que l'utilisateur se choisit.
 pub fn choisir_pseudo(pseudo: &str) -> Result<String, &'static str> {
-    let propre = nettoyer_pseudo(pseudo).ok_or("Il faut un pseudo, avec au moins une lettre ou un chiffre.")?;
-    if est_reserve(&propre) { Err("«\u{a0}moi\u{a0}» désigne déjà tes propres messages. Prends un autre pseudo.") } else { Ok(propre) }
+    let propre = nettoyer_pseudo(pseudo).ok_or("You need a name with at least one letter or number.")?;
+    match &propre {
+        p if MOI.iter().any(|moi| meme_nom(p, moi)) => Err("That's how aparte labels your own messages. Pick another name."),
+        p if meme_nom(p, TOUS) => Err("“@everyone” already pings the whole group. Pick another name."),
+        _ => Ok(propre),
+    }
 }
 
 pub fn est_reserve(pseudo: &str) -> bool {
-    meme_nom(pseudo, RESERVE)
+    MOI.iter().chain([&TOUS]).any(|nom| meme_nom(pseudo, nom))
 }
 
 /// Vrai si deux pseudos se confondent à l'œil : casse, accents, espaces, ou lettres jumelles d'un autre alphabet.
@@ -81,6 +91,9 @@ mod tests {
         for (un, autre) in [("Alice", "Alicia"), ("Zina", "Élise"), ("Bob 2", "Bob 3"), ("Саша", "Маша")] {
             assert!(!meme_nom(un, autre), "{un} et {autre}");
         }
-        assert!(choisir_pseudo("MOI").is_err() && choisir_pseudo("Moira").is_ok());
+        assert!(choisir_pseudo("Moira").is_ok() && choisir_pseudo("Mehdi").is_ok());
+        for pris in ["Me", "ME", "moi", "Everyone", "everyοne"] {
+            assert!(choisir_pseudo(pris).is_err() && est_reserve(pris), "{pris}");
+        }
     }
 }

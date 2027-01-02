@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use aparte::coffre::{Coffre, Contenu};
+use aparte::coffre::{Coffre, Contenu, Groupe};
 use aparte::reseau::{Acces, Evenement, IdMembre, Lien, Ordre, Reseau};
 use aparte::salon::{cle_partagee, identifiant};
 use aparte::session::{Paquet, Recu, Session, nouvelle_identite};
@@ -23,7 +23,11 @@ use tungstenite::{Message as Trame, WebSocket};
 pub const CODE: &str = "pluie tambour 42";
 
 pub fn contenu(pseudo: &str) -> Contenu {
-    Contenu::nouveau(pseudo.into(), nouvelle_identite().unwrap(), [7; 32], "wss://relais.exemple.fr".into(), None)
+    Contenu::nouveau(pseudo.into(), nouvelle_identite().unwrap(), groupe("My group", 7))
+}
+
+pub fn groupe(nom: &str, secret: u8) -> Groupe {
+    Groupe { nom: nom.into(), secret: [secret; 32], relais: "wss://relais.exemple.fr".into(), inviteur: None }
 }
 
 pub struct Relais(Child, pub String);
@@ -131,7 +135,7 @@ impl Pirate {
     }
 
     pub fn saluer(&mut self, pseudo: &str) {
-        self.dire(&Paquet::Bonjour { pseudo: pseudo.into(), images: true });
+        self.dire(&Paquet::Bonjour { pseudo: pseudo.into(), images: true, gestes: true });
     }
 
     /// Une trame que personne ne peut déchiffrer.
@@ -208,7 +212,7 @@ pub fn converser(dossier: &Path, largeur: f32, hauteur: f32) -> (Banc, Sender<Ev
     let coffre = Coffre::creer(&dossier.join("coffre.aparte"), CODE, contenu("Norman")).unwrap();
     let mut banc = lancer(dossier, largeur, hauteur);
     let (reseau, evenements, ordres) = Reseau::factice();
-    let conversation = Conversation::avec_reseau(&banc.ctx, coffre, reseau);
+    let conversation = Conversation::avec_reseaux(&banc.ctx, coffre, vec![reseau]);
     banc.state_mut().ecran = Ecran::Conversation(Box::new(conversation));
     evenements.send(Evenement::Lien(Lien::Connecte)).unwrap();
     banc.input_mut().focused = true;
@@ -221,13 +225,17 @@ pub fn arrivee(n: u8, pseudo: &str) -> Evenement {
 }
 
 pub fn message(n: u8, texte: &str) -> Evenement {
+    numerote(n, 1, texte)
+}
+
+pub fn numerote(n: u8, id: u64, texte: &str) -> Evenement {
     let chiffre = (0..=255u8).map(|i| i.wrapping_mul(167).wrapping_add(n * 13)).collect();
-    Evenement::Message { de: [n; 8], id: 1, texte: texte.into(), chiffre }
+    Evenement::Message { de: [n; 8], id, texte: texte.into(), reponse: None, chiffre }
 }
 
 pub fn presents(banc: &Banc) -> usize {
     match &banc.state().ecran {
-        Ecran::Conversation(c) => c.presents.len(),
+        Ecran::Conversation(c) => c.fil().presents.len(),
         _ => panic!("pas dans la conversation"),
     }
 }

@@ -1,10 +1,14 @@
 [package]
 name = "aparte"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Codealuxz/aparte"
 publish = false
+
+[features]
+# La barre de fenêtre de Windows et de Linux, pour l'essayer sur un Mac.
+barre-integree = []
 
 [lib]
 name = "aparte"
@@ -39,6 +43,14 @@ bech32 = "0.12.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent", "NSScreen", "NSSound", "std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSGeometry", "objc2-core-foundation", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }

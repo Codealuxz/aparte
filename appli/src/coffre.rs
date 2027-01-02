@@ -12,11 +12,14 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::adresse::Adresse;
-use crate::pseudo::{est_reserve, meme_nom};
+use crate::pseudo::{PSEUDO_MAX, est_reserve, meme_nom};
 
 pub const CODE_MIN: usize = 8;
 /// Sans plafond, un membre qui revient sans cesse avec une clé neuve ferait grossir le coffre jusqu'à le rendre illisible.
 pub const CONNUS_MAX: usize = 200;
+/// Une connexion au relais par groupe, et il en accepte 30 par adresse IP.
+pub const GROUPES_MAX: usize = 10;
+pub const PREMIER_GROUPE: &str = "My group";
 
 const MAGIE: &[u8; 8] = b"APARTE1\0";
 const TAILLE_SEL: usize = 16;
@@ -37,42 +40,84 @@ pub struct Contenu {
     pub cle_privee: [u8; 32],
     #[zeroize(skip)]
     pub cle_publique: [u8; 32],
-    pub secret_salon: [u8; 32],
-    #[zeroize(skip)]
-    pub relais: String,
+    /// Jamais vide : un coffre d'avant la 1.2 n'avait qu'un salon, repris à l'ouverture.
+    #[serde(default)]
+    pub groupes: Vec<Groupe>,
     #[zeroize(skip)]
     #[serde(default)]
     pub connus: Vec<Connu>,
-    /// Adresse de la personne qui a donné l'invitation : à sa première arrivée, elle est vérifiée d'office.
-    #[zeroize(skip)]
-    #[serde(default)]
-    pub inviteur: Option<Adresse>,
     #[serde(default)]
     pub animations_reduites: bool,
     #[serde(default = "vrai")]
     pub brouiller_en_arriere_plan: bool,
     #[serde(default)]
     pub captures_permises: bool,
+    #[serde(default = "vrai")]
+    pub son: bool,
+    #[serde(default = "vrai")]
+    pub notification: bool,
+    /// Dire aux autres qu'on est en train d'écrire.
+    #[serde(default = "vrai")]
+    pub frappe: bool,
 }
 
 fn vrai() -> bool {
     true
 }
 
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct Groupe {
+    #[zeroize(skip)]
+    pub nom: String,
+    pub secret: [u8; 32],
+    #[zeroize(skip)]
+    pub relais: String,
+    /// Adresse de la personne qui a donné l'invitation : à sa première arrivée, elle est vérifiée d'office.
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub inviteur: Option<Adresse>,
+}
+
+/// Le salon unique des coffres d'avant la 1.2.
+#[derive(Deserialize)]
+struct Salon {
+    secret_salon: [u8; 32],
+    relais: String,
+    #[serde(default)]
+    inviteur: Option<Adresse>,
+}
+
+impl From<Salon> for Groupe {
+    fn from(salon: Salon) -> Self {
+        Self { nom: PREMIER_GROUPE.into(), secret: salon.secret_salon, relais: salon.relais, inviteur: salon.inviteur }
+    }
+}
+
 impl Contenu {
-    pub fn nouveau(pseudo: String, (cle_privee, cle_publique): ([u8; 32], [u8; 32]), secret_salon: [u8; 32], relais: String, inviteur: Option<Adresse>) -> Self {
+    pub fn nouveau(pseudo: String, (cle_privee, cle_publique): ([u8; 32], [u8; 32]), groupe: Groupe) -> Self {
         Self {
             pseudo,
             cle_privee,
             cle_publique,
-            secret_salon,
-            relais,
+            groupes: vec![groupe],
             connus: Vec::new(),
-            inviteur,
             animations_reduites: false,
             brouiller_en_arriere_plan: true,
             captures_permises: false,
+            son: true,
+            notification: true,
+            frappe: true,
         }
+    }
+
+    /// Deux groupes du même nom se confondraient dans la liste.
+    pub fn nom_libre(&self, voulu: &str) -> String {
+        let pris = |nom: &str| self.groupes.iter().any(|g| meme_nom(&g.nom, nom));
+        if !pris(voulu) {
+            return voulu.to_owned();
+        }
+        let court: String = voulu.chars().take(PSEUDO_MAX - 3).collect();
+        (2..).map(|n| format!("{} {n}", court.trim_end())).find(|nom| !pris(nom)).expect("les nombres ne manquent pas")
     }
 
     pub fn verifie(&self, cle: &[u8; 32]) -> bool {
@@ -155,14 +200,14 @@ pub enum ErreurCoffre {
 impl std::fmt::Display for ErreurCoffre {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CodeRefuse => write!(f, "Code refusé."),
-            Self::Abime => write!(f, "Le fichier coffre.aparte est abîmé ou incomplet."),
+            Self::CodeRefuse => write!(f, "Wrong passcode."),
+            Self::Abime => write!(f, "The file coffre.aparte is damaged or incomplete."),
             Self::LectureSeule => write!(
                 f,
-                "Impossible d'écrire sur la clé. Si elle est en NTFS, un Mac ne peut que la lire : reformate-la en exFAT."
+                "Can't write to the drive. If it's formatted as NTFS, a Mac can only read it: reformat it as exFAT."
             ),
-            Self::DejaPresent => write!(f, "Il y a déjà un coffre sur cette clé."),
-            Self::Disque(detail) => write!(f, "La clé ne répond pas : {detail}"),
+            Self::DejaPresent => write!(f, "This drive is already set up."),
+            Self::Disque(detail) => write!(f, "The drive isn't responding: {detail}"),
         }
     }
 }
@@ -227,20 +272,26 @@ impl Coffre {
                 )
                 .map_err(|_| ErreurCoffre::CodeRefuse)?,
         );
-        let contenu = serde_json::from_slice(&clair).map_err(|_| ErreurCoffre::Abime)?;
+        let mut contenu: Contenu = serde_json::from_slice(&clair).map_err(|_| ErreurCoffre::Abime)?;
+        if contenu.groupes.is_empty() {
+            contenu.groupes.push(serde_json::from_slice::<Salon>(&clair).map_err(|_| ErreurCoffre::Abime)?.into());
+        }
         Ok(Self { chemin: chemin.to_owned(), entete, cle, contenu })
     }
 
     /// Écrit à côté puis remplace : une clé arrachée en pleine écriture garde l'ancien coffre intact.
     pub fn enregistrer(&self) -> Result<(), ErreurCoffre> {
-        let clair = Zeroizing::new(serde_json::to_vec(&self.contenu).map_err(|e| ErreurCoffre::Disque(e.to_string()))?);
+        self.ecrire(&Zeroizing::new(serde_json::to_vec(&self.contenu).map_err(|e| ErreurCoffre::Disque(e.to_string()))?))
+    }
+
+    fn ecrire(&self, clair: &[u8]) -> Result<(), ErreurCoffre> {
         let nonce: [u8; TAILLE_NONCE] = hasard()?;
         let secret = chiffre(&self.cle)
-            .encrypt(&XNonce::from(nonce), Payload { msg: &clair, aad: &self.entete })
-            .map_err(|_| ErreurCoffre::Disque("chiffrement impossible".into()))?;
+            .encrypt(&XNonce::from(nonce), Payload { msg: clair, aad: &self.entete })
+            .map_err(|_| ErreurCoffre::Disque("encryption failed".into()))?;
 
         if (TAILLE_ENTETE + TAILLE_NONCE + secret.len()) as u64 > TAILLE_MAX_FICHIER {
-            return Err(ErreurCoffre::Disque("le coffre serait trop gros pour être relu".into()));
+            return Err(ErreurCoffre::Disque("the file would be too big to read back".into()));
         }
 
         let provisoire = self.chemin.with_extension("nouveau");
@@ -309,4 +360,37 @@ fn deriver(code: &str, entete: &[u8; TAILLE_ENTETE]) -> Result<Zeroizing<[u8; 32
         .hash_password_into(code.as_bytes(), &entete[20..], cle.as_mut())
         .map_err(|_| ErreurCoffre::Abime)?;
     Ok(cle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Une clé préparée avec la 1.1 : un seul salon, et aucun des réglages arrivés depuis.
+    #[test]
+    fn ancien_coffre_repris_avec_son_salon() {
+        let dossier = tempfile::tempdir().unwrap();
+        let chemin = dossier.path().join("coffre.aparte");
+        let groupe = Groupe { nom: "Canal".into(), secret: [8; 32], relais: "wss://relais.exemple.fr".into(), inviteur: None };
+        let coffre = Coffre::creer(&chemin, "canal lumiere portail", Contenu::nouveau("Élodie".into(), ([1; 32], [2; 32]), groupe)).unwrap();
+
+        let mut json = serde_json::to_value(&coffre.contenu).unwrap();
+        let ancien = json.as_object_mut().unwrap();
+        for recent in ["groupes", "son", "notification", "frappe", "captures_permises"] {
+            assert!(ancien.remove(recent).is_some(), "{recent}");
+        }
+        ancien.insert("connus".into(), serde_json::json!([{ "cle": vec![3u8; 32], "pseudo": "Zina" }]));
+        ancien.insert("secret_salon".into(), serde_json::json!(vec![8u8; 32]));
+        ancien.insert("relais".into(), "wss://relais.exemple.fr".into());
+        coffre.ecrire(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let repris = Coffre::ouvrir(&chemin, "canal lumiere portail").unwrap();
+        let contenu = &repris.contenu;
+        assert_eq!(contenu.groupes.len(), 1);
+        assert_eq!((contenu.groupes[0].secret, contenu.groupes[0].relais.as_str(), contenu.groupes[0].nom.as_str()), ([8; 32], "wss://relais.exemple.fr", PREMIER_GROUPE));
+        assert!(contenu.groupes[0].inviteur.is_none() && !contenu.verifie(&[3; 32]));
+        assert!(contenu.son && contenu.notification && contenu.frappe && !contenu.captures_permises);
+        repris.enregistrer().unwrap();
+        assert_eq!(Coffre::ouvrir(&chemin, "canal lumiere portail").unwrap().contenu.groupes[0].secret, [8; 32], "le salon est perdu après une écriture");
+    }
 }

@@ -6,18 +6,19 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame, Image, ImageSource,
     Key, Margin, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, ViewportCommand, WidgetInfo, Role, include_image, pos2, vec2,
 };
+use eframe::egui::emath::GuiRounding;
 use eframe::egui::text_edit::{TextEditOutput, TextEditState};
 
 pub const NOIR: Color32 = Color32::BLACK;
 pub const ETEINT: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
 pub const TRAIT: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
 pub const GRIS: Color32 = Color32::from_rgb(0x96, 0x96, 0x96);
+/// Ce que l'utilisateur a écrit lui-même : lisible, mais en retrait derrière ce qu'il reçoit.
+pub const SIEN: Color32 = Color32::from_rgb(0xB4, 0xB4, 0xB2);
 pub const BLANC: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF2);
 pub const ROUGE: Color32 = Color32::from_rgb(0xFF, 0x5A, 0x3C);
 
 pub const DUREE: f32 = 0.16;
-/// Sur Mac, la fenêtre monte jusqu'en haut : les trois boutons du système se posent sur l'appli.
-pub const RETRAIT_HAUT: f32 = if cfg!(target_os = "macos") { 22.0 } else { 0.0 };
 
 pub fn mono(taille: f32) -> FontId {
     FontId::monospace(taille)
@@ -50,6 +51,8 @@ pub fn installer(ctx: &egui::Context) {
         style.spacing.item_spacing = vec2(8.0, 8.0);
         style.spacing.scroll = egui::style::ScrollStyle::thin();
         style.interaction.selectable_labels = false;
+        // Par défaut, un bouton réagit déjà à cinq points de son bord. Le dixième qui reste absorbe les arrondis.
+        style.interaction.interact_radius = 0.1;
         let v = &mut style.visuals;
         v.panel_fill = NOIR;
         v.window_fill = NOIR;
@@ -105,6 +108,37 @@ pub fn adoucir(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// La même longueur en nombre entier de pixels, jamais zéro. À 125 ou 150 %, un trait d'un point couvre un pixel et un bout du
+/// suivant : il paraît flou et presque deux fois trop épais.
+pub fn pixels_entiers(ctx: &egui::Context, points: f32) -> f32 {
+    let echelle = ctx.pixels_per_point();
+    (points * echelle + 0.01).floor().max(1.0) / echelle
+}
+
+/// Un trait fin, net à toutes les échelles d'affichage.
+pub fn trait_net(ctx: &egui::Context, couleur: Color32) -> Stroke {
+    Stroke::new(pixels_entiers(ctx, 1.0), couleur)
+}
+
+/// Réserve une place calée sur les pixels de l'écran : la zone cliquable est exactement celle qui est dessinée.
+fn reserver(ui: &mut Ui, taille: Vec2, sens: Sense) -> (Rect, Response) {
+    let echelle = ui.pixels_per_point();
+    let (id, libre) = ui.allocate_space(taille);
+    let coin = ui.layout().align_size_within_rect(taille, libre).min;
+    let place = Rect::from_min_size(coin.round_to_pixels(echelle), taille.round_to_pixels(echelle));
+    (place, ui.interact(place, id, sens))
+}
+
+/// Centre un contenu sans qu'il tombe entre deux pixels.
+fn centrer(ui: &Ui, cadre: Rect, taille: Vec2) -> Rect {
+    Rect::from_min_size(cadre.min + ((cadre.size() - taille) / 2.0).round_to_pixels(ui.pixels_per_point()), taille)
+}
+
+/// Le cadre gris d'un composant atteint au clavier.
+pub fn cerner(ui: &Ui, rect: Rect) {
+    ui.painter().rect_stroke(rect.expand(pixels_entiers(ui.ctx(), 3.0)), 0.0, trait_net(ui.ctx(), GRIS), StrokeKind::Inside);
+}
+
 macro_rules! icones {
     ($($nom:ident => $fichier:literal),+ $(,)?) => {
         $(pub fn $nom() -> ImageSource<'static> { include_image!(concat!("../../ressources/icones/", $fichier)) })+
@@ -123,6 +157,14 @@ pub mod icone {
         image => "image.svg",
         dossier => "folder.svg",
         retour => "arrow-left.svg",
+        coffre_fort => "archive.svg",
+        fichier => "file.svg",
+        groupe => "users.svg",
+        ajouter => "plus.svg",
+        supprimer => "trash.svg",
+        repondre => "corner-down-left.svg",
+        copier => "copy.svg",
+        derouler => "chevron-down.svg",
     }
 }
 
@@ -174,12 +216,13 @@ impl<'a> Bouton<'a> {
         let galley = ui.painter().layout_no_wrap(self.libelle.to_owned(), if self.genre == Genre::Principal { gras(14.0) } else { mono(14.0) }, BLANC);
         let largeur = if self.icone_seule { hauteur } else { galley.size().x + if plein { 36.0 } else { 20.0 } };
         let sens = if self.actif { Sense::click() } else { Sense::hover() };
-        let (place, reponse) = ui.allocate_exact_size(vec2(largeur, hauteur), sens);
+        let (place, reponse) = reserver(ui, vec2(largeur, hauteur), sens);
         reponse.widget_info(|| WidgetInfo::labeled(Role::Button, self.actif, self.libelle));
 
         let survol = adoucir(ui.ctx().animate_bool(reponse.id.with("survol"), self.actif && (reponse.hovered() || reponse.has_focus())));
         let appui = ui.ctx().animate_bool_responsive(reponse.id.with("appui"), reponse.is_pointer_button_down_on());
-        let rect = place.scale_from_center(1.0 - 0.03 * appui);
+        // À l'appui, le cadre se resserre du même nombre de pixels sur ses quatre bords : le contenu, lui, ne bouge pas.
+        let rect = place.shrink((appui * pixels_entiers(ui.ctx(), 1.0)).round_to_pixels(ui.pixels_per_point()));
         let (repos, actif) = match self.genre {
             _ if !self.actif => ((NOIR, GRIS, if plein { TRAIT } else { NOIR }), (NOIR, GRIS, NOIR)),
             Genre::Principal => ((BLANC, NOIR, BLANC), (NOIR, BLANC, BLANC)),
@@ -191,19 +234,21 @@ impl<'a> Bouton<'a> {
             if zone.width() <= 0.0 {
                 continue;
             }
-            let peintre = ui.painter().with_clip_rect(zone.intersect(ui.clip_rect()));
-            peintre.rect(rect, 0.0, fond, Stroke::new(1.0, bord), StrokeKind::Inside);
+            let mut calque = ui.new_child(egui::UiBuilder::new().max_rect(zone));
+            calque.set_clip_rect(zone.intersect(ui.clip_rect()));
+            calque.painter().rect(rect, 0.0, fond, trait_net(ui.ctx(), bord), StrokeKind::Inside);
             match (&self.icone, self.icone_seule) {
                 (Some(source), true) => {
-                    Image::new(source.clone()).tint(encre).paint_at(&ui.new_child(egui::UiBuilder::new().max_rect(zone)), Rect::from_center_size(rect.center(), Vec2::splat(ICONE)));
+                    let taille = Vec2::splat(pixels_entiers(ui.ctx(), ICONE));
+                    Image::new(source.clone()).tint(encre).paint_at(&calque, centrer(ui, place, taille));
                 }
                 _ => {
-                    peintre.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley.clone(), encre);
+                    calque.painter().galley_with_override_text_color(centrer(ui, place, galley.size()).min, galley.clone(), encre);
                 }
             }
         }
         if reponse.has_focus() {
-            ui.painter().rect_stroke(place.expand(3.0), 0.0, Stroke::new(1.0, GRIS), StrokeKind::Inside);
+            cerner(ui, place);
         }
         let reponse = if self.icone_seule { reponse.on_hover_text(self.libelle) } else { reponse };
         if self.actif { reponse.on_hover_cursor(CursorIcon::PointingHand) } else { reponse }
@@ -249,9 +294,9 @@ impl Champ<'_> {
 /// Le trait sous un champ : gris au repos, puis blanc de gauche à droite quand on y écrit.
 pub fn souligner(ctx: &egui::Context, peintre: &egui::Painter, rect: Rect, reponse: &Response, repos: Color32) {
     let eclat = adoucir(ctx.animate_bool(reponse.id.with("eclat"), reponse.has_focus()));
-    peintre.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, repos));
+    peintre.hline(rect.x_range(), rect.bottom(), trait_net(ctx, repos));
     if eclat > 0.0 {
-        peintre.hline(rect.left()..=rect.left() + rect.width() * eclat, rect.bottom(), Stroke::new(1.0, BLANC));
+        peintre.hline(rect.left()..=rect.left() + rect.width() * eclat, rect.bottom(), trait_net(ctx, BLANC));
     }
 }
 
@@ -259,7 +304,7 @@ pub fn souligner(ctx: &egui::Context, peintre: &egui::Painter, rect: Rect, repon
 pub fn souligner_lien(ui: &Ui, texte: Rect, reponse: &Response, couleur: Color32) {
     let part = adoucir(ui.ctx().animate_bool(reponse.id.with("lien"), reponse.hovered() || reponse.has_focus()));
     if part > 0.0 {
-        ui.painter().hline(texte.left()..=texte.left() + texte.width() * part, texte.bottom() + 1.0, Stroke::new(1.0, couleur));
+        ui.painter().hline(texte.left()..=texte.left() + texte.width() * part, texte.bottom() + 1.0, trait_net(ui.ctx(), couleur));
     }
 }
 
@@ -269,7 +314,7 @@ pub fn bascule(ui: &mut Ui, actif: &mut bool, libelle: &str, aide: &str) -> Resp
     let titre = ui.painter().layout(libelle.to_owned(), mono(14.0), BLANC, largeur - 60.0);
     let note = ui.painter().layout(aide.to_owned(), mono(12.5), GRIS, largeur - 60.0);
     let bas_titre = titre.size().y + 3.0;
-    let (rect, mut reponse) = ui.allocate_exact_size(vec2(largeur, bas_titre + note.size().y), Sense::click());
+    let (rect, mut reponse) = reserver(ui, vec2(largeur, bas_titre + note.size().y), Sense::click());
     if reponse.clicked() {
         *actif = !*actif;
         reponse.mark_changed();
@@ -279,11 +324,11 @@ pub fn bascule(ui: &mut Ui, actif: &mut bool, libelle: &str, aide: &str) -> Resp
     ui.painter().galley(rect.min, titre, BLANC);
     ui.painter().galley(rect.min + vec2(0.0, bas_titre), note, GRIS);
     let rail = Rect::from_min_size(pos2(rect.right() - RAIL.x, rect.top()), RAIL);
-    ui.painter().rect(rail, 0.0, NOIR.lerp_to_gamma(BLANC, t), Stroke::new(1.0, GRIS.lerp_to_gamma(BLANC, t)), StrokeKind::Inside);
+    ui.painter().rect(rail, 0.0, NOIR.lerp_to_gamma(BLANC, t), trait_net(ui.ctx(), GRIS.lerp_to_gamma(BLANC, t)), StrokeKind::Inside);
     let curseur = Rect::from_min_size(rail.min + vec2(4.0 + 20.0 * t, 4.0), vec2(12.0, 12.0));
     ui.painter().rect_filled(curseur, 0.0, GRIS.lerp_to_gamma(NOIR, t));
     if reponse.has_focus() {
-        ui.painter().rect_stroke(rail.expand(3.0), 0.0, Stroke::new(1.0, GRIS), StrokeKind::Inside);
+        cerner(ui, rail);
     }
     reponse.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -293,9 +338,9 @@ pub fn alternative(ui: &mut Ui, choix: [&str; 2], actif: &mut usize) -> Response
     const HAUTEUR: f32 = 34.0;
     let id = ui.scope_id().with(choix);
     let galleys = choix.map(|libelle| ui.painter().layout_no_wrap(libelle.to_owned(), mono(14.0), BLANC));
-    let case = (galleys[0].size().x.max(galleys[1].size().x) + 28.0).min(ui.available_width() / 2.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(case * 2.0, HAUTEUR), Sense::hover());
-    let zone = |i: usize| Rect::from_min_size(rect.min + vec2(case * i as f32, 0.0), vec2(case, HAUTEUR));
+    let case = pixels_entiers(ui.ctx(), (galleys[0].size().x.max(galleys[1].size().x) + 28.0).min(ui.available_width() / 2.0));
+    let (rect, _) = reserver(ui, vec2(case * 2.0, HAUTEUR), Sense::hover());
+    let zone = |i: usize| Rect::from_min_size(rect.min + vec2(case * i as f32, 0.0), vec2(case, rect.height()));
     let reponses = [0, 1].map(|i| {
         let reponse = ui.interact(zone(i), id.with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         if reponse.clicked() {
@@ -305,8 +350,8 @@ pub fn alternative(ui: &mut Ui, choix: [&str; 2], actif: &mut usize) -> Response
         reponse
     });
     let x = ui.ctx().animate_value_with_time(id, case * *actif as f32, ui.style().animation_time);
-    let selection = Rect::from_min_size(rect.min + vec2(x, 0.0), vec2(case, HAUTEUR));
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, TRAIT), StrokeKind::Inside);
+    let selection = Rect::from_min_size(rect.min + vec2(x, 0.0), vec2(case, rect.height()));
+    ui.painter().rect_stroke(rect, 0.0, trait_net(ui.ctx(), TRAIT), StrokeKind::Inside);
     for (clip, fond, encre) in [(rect, None, GRIS), (selection, Some(BLANC), NOIR)] {
         let peintre = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
         if let Some(fond) = fond {
@@ -314,11 +359,11 @@ pub fn alternative(ui: &mut Ui, choix: [&str; 2], actif: &mut usize) -> Response
         }
         for (i, galley) in galleys.iter().enumerate() {
             let couleur = if fond.is_none() && reponses[i].hovered() { BLANC } else { encre };
-            peintre.galley_with_override_text_color(zone(i).center() - galley.size() / 2.0, galley.clone(), couleur);
+            peintre.galley_with_override_text_color(centrer(ui, zone(i), galley.size()).min, galley.clone(), couleur);
         }
     }
     if reponses.iter().any(Response::has_focus) {
-        ui.painter().rect_stroke(rect.expand(3.0), 0.0, Stroke::new(1.0, GRIS), StrokeKind::Inside);
+        cerner(ui, rect);
     }
     let [gauche, droite] = reponses;
     gauche | droite
@@ -362,11 +407,4 @@ pub fn ecrire_ligne(ui: &Ui, place: Pos2, ancrage: Align2, contenu: &str, police
     let rect = ancrage.anchor_size(place, galley.size());
     ui.painter().galley(rect.min, galley, couleur);
     rect
-}
-
-/// Permet d'attraper la fenêtre par cette zone, puisqu'elle n'a plus de barre de titre sur Mac.
-pub fn deplacer_fenetre(ui: &Ui, zone: Rect) {
-    if cfg!(target_os = "macos") && ui.interact(zone, ui.scope_id().with("deplacer"), Sense::drag()).drag_started() {
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
 }

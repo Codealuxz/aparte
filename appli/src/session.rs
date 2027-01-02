@@ -21,8 +21,17 @@ pub enum Paquet {
         /// Absent des premières versions : elles coupent le lien devant un paquet qu'elles ne connaissent pas.
         #[serde(default)]
         images: bool,
+        /// Sait supprimer un message, et dire qu'il écrit, depuis la 1.2.
+        #[serde(default)]
+        gestes: bool,
     },
-    Message { id: u64, texte: String },
+    Message {
+        id: u64,
+        texte: String,
+        /// Une ancienne version l'ignore et affiche le texte seul.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reponse: Option<Reference>,
+    },
     Recu { id: u64 },
     Effacer,
     /// La conversation a bien été effacée ici.
@@ -31,6 +40,20 @@ pub enum Paquet {
     Image { id: u64, indice: u32, taille: u32, donnees: String },
     /// Nombre de morceaux arrivés : sans cet accusé, l'expéditeur attend.
     Avance { id: u64, morceaux: u32 },
+    /// Retire des messages de celui qui parle, et de lui seul.
+    Supprimer { ids: Vec<u64> },
+    /// Ces messages n'existent plus ici.
+    Supprimes { ids: Vec<u64> },
+    /// Est en train d'écrire. À redire tant que ça dure.
+    Ecrit,
+}
+
+/// Le message auquel on répond. Jamais son texte : sinon, on pourrait faire dire n'importe quoi à quelqu'un, et un nouveau
+/// venu lirait ce qui s'est écrit avant lui.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    pub auteur: [u8; 32],
+    pub id: u64,
 }
 
 #[derive(Debug)]
@@ -62,7 +85,7 @@ pub enum Recu {
 
 /// Génère l'identité d'un membre : clé privée, clé publique.
 pub fn nouvelle_identite() -> Result<([u8; 32], [u8; 32]), ErreurCoffre> {
-    let echec = || ErreurCoffre::Disque("création de l'identité impossible".into());
+    let echec = || ErreurCoffre::Disque("couldn't create your identity".into());
     let paire = Builder::new(PROTOCOLE.parse().map_err(|_| echec())?).generate_keypair().map_err(|_| echec())?;
     Ok((paire.private.as_slice().try_into().map_err(|_| echec())?, paire.public.as_slice().try_into().map_err(|_| echec())?))
 }

@@ -7,14 +7,15 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::egui::{self, Align2, Color32, Frame, Key, Margin, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::barre::deplacer_fenetre;
 use super::matrice::{Activite, Matrice, brasser, peindre_octet};
 use super::theme::*;
-use crate::coffre::{CODE_MIN, Coffre, Contenu, ErreurCoffre, code_trop_facile, hasard};
-use crate::pseudo::choisir_pseudo;
+use crate::coffre::{CODE_MIN, Coffre, Contenu, ErreurCoffre, Groupe, PREMIER_GROUPE, code_trop_facile, hasard};
+use crate::pseudo::{choisir_pseudo, nettoyer_nom};
 use crate::salon::{Invitation, verifier_relais};
 use crate::session::nouvelle_identite;
 
-pub const CODE_FACILE: &str = "Trop facile à deviner. Prends plusieurs mots au hasard.";
+pub const CODE_FACILE: &str = "Too easy to guess. Use several random words.";
 pub const RELAIS_PAR_DEFAUT: &str = "wss://aparte.codealuxz.fr";
 const DUREE_REFUS: f64 = 0.5;
 const HAUTEUR_LIGNE: f32 = 36.0;
@@ -125,11 +126,11 @@ impl Creation {
             ui.add_space(12.0);
             match &self.erreur {
                 Some(erreur) => avertissement(ui, erreur, ROUGE),
-                None if occupe => paragraphe(ui, "Chiffrement de la clé.", GRIS),
+                None if occupe => paragraphe(ui, "Encrypting the drive.", GRIS),
                 None => paragraphe(ui, &self.aide(), GRIS),
             }
             ui.add_space(14.0);
-            let libelle = if self.etape == Etape::Acces { "Préparer la clé" } else { "Continuer" };
+            let libelle = if self.etape == Etape::Acces { "Set up drive" } else { "Continue" };
             avancer |= Bouton::new(libelle, Genre::Principal).actif(!occupe).montrer(ui).clicked();
             if avancer && !occupe {
                 self.avancer(ui);
@@ -141,15 +142,15 @@ impl Creation {
 
     fn aide(&self) -> String {
         if self.etape == Etape::Acces && self.mode == 1 && let Ok(invitation) = Invitation::lire(&self.invitation) {
-            return format!("Ce salon passe par {}, choisi par la personne qui t'invite. Ce serveur verra ton adresse IP, pas tes messages.", invitation.relais);
+            return format!("This group goes through {}, picked by whoever invited you. That server will see your IP address, not your messages.", invitation.relais);
         }
         let aide = match self.etape {
-            Etape::Pseudo => "Clé neuve. Choisis le nom que les autres verront.",
-            Etape::Code => "8 caractères minimum, plusieurs mots au hasard de préférence. Oublié, il ne se récupère pas.",
-            Etape::Encore => "Le même code, pour être sûr.",
-            Etape::Salon => "Crée un salon, ou rejoins celui de quelqu'un.",
-            Etape::Acces if self.mode == 0 => "Le serveur qui fait passer les messages. Il ne peut pas les lire.",
-            Etape::Acces => "Colle le texte qui commence par «\u{a0}aparte-\u{a0}».",
+            Etape::Pseudo => "New drive. Pick the name others will see.",
+            Etape::Code => "At least 8 characters, ideally several random words. If you forget it, it can't be recovered.",
+            Etape::Encore => "The same passcode, to be sure.",
+            Etape::Salon => "Create a group, or join someone's. You can add more later.",
+            Etape::Acces if self.mode == 0 => "The server that passes messages along. It can't read them.",
+            Etape::Acces => "Paste the text that starts with “aparte-”.",
         };
         aide.to_owned()
     }
@@ -157,12 +158,12 @@ impl Creation {
     /// Une ligne « nom, valeur ». Renvoie vrai quand on valide avec Entrée.
     fn ligne(&mut self, ui: &mut Ui, etape: Etape, occupe: bool, matrice: &mut Matrice) -> bool {
         let (court, complet) = match etape {
-            Etape::Pseudo => ("pseudo", "Pseudo"),
-            Etape::Code => ("code", "Code d'accès"),
-            Etape::Encore => ("encore", "Le même code, encore une fois"),
-            Etape::Salon => ("salon", "Salon"),
-            Etape::Acces if self.mode == 0 => ("relais", "Serveur relais"),
-            Etape::Acces => ("invitation", "Invitation"),
+            Etape::Pseudo => ("name", "Name"),
+            Etape::Code => ("passcode", "Passcode"),
+            Etape::Encore => ("again", "Same passcode again"),
+            Etape::Salon => ("group", "Group"),
+            Etape::Acces if self.mode == 0 => ("relay", "Relay server"),
+            Etape::Acces => ("invite", "Invite"),
         };
         let active = etape == self.etape && !occupe;
         let (rect, place) = poser_ligne(ui, court, active, etape <= self.etape);
@@ -186,9 +187,9 @@ impl Creation {
                 return false;
             }
             let reponse = ui.interact(rect, ui.scope_id().with(("revenir", etape as usize)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            reponse.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Modifier : {complet}")));
+            reponse.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Edit: {complet}")));
             if reponse.hovered() || reponse.has_focus() {
-                ecrire_ligne(ui, place.right_center(), Align2::RIGHT_CENTER, "modifier", mono(13.0), BLANC, 90.0);
+                ecrire_ligne(ui, place.right_center(), Align2::RIGHT_CENTER, "edit", mono(13.0), BLANC, 90.0);
             }
             if reponse.clicked() {
                 self.etape = etape;
@@ -249,11 +250,11 @@ impl Creation {
             Etape::Code => {
                 let longueur = self.code.chars().count();
                 if longueur < CODE_MIN {
-                    return Some(format!("Trop court : {longueur} sur {CODE_MIN} caractères."));
+                    return Some(format!("Too short: {longueur} of {CODE_MIN} characters."));
                 }
                 code_trop_facile(&self.code).then(|| CODE_FACILE.into())
             }
-            Etape::Encore => (self.code != self.confirmation).then(|| "Les deux codes sont différents.".into()),
+            Etape::Encore => (self.code != self.confirmation).then(|| "The two passcodes don't match.".into()),
             Etape::Salon => None,
             Etape::Acces if self.mode == 0 => verifier_relais(&self.relais).err().map(Into::into),
             Etape::Acces => Invitation::lire(&self.invitation).err().map(Into::into),
@@ -269,26 +270,31 @@ impl Creation {
                 return;
             }
         }
-        let (secret_salon, relais, inviteur) = if self.mode == 0 {
+        let groupe = if self.mode == 0 {
             match (verifier_relais(&self.relais), hasard::<32>()) {
-                (Ok(relais), Ok(secret)) => (secret, relais, None),
-                _ => return self.erreur = Some("Le générateur aléatoire du système ne répond pas.".into()),
+                (Ok(relais), Ok(secret)) => Groupe { nom: PREMIER_GROUPE.into(), secret, relais, inviteur: None },
+                _ => return self.erreur = Some("Your system's random generator isn't responding.".into()),
             }
         } else {
             match Invitation::lire(&self.invitation) {
-                Ok(invitation) => (invitation.secret, invitation.relais, Some(invitation.inviteur)),
+                Ok(invitation) => Groupe {
+                    nom: invitation.nom.as_deref().and_then(nettoyer_nom).unwrap_or_else(|| PREMIER_GROUPE.into()),
+                    secret: invitation.secret,
+                    relais: invitation.relais.clone(),
+                    inviteur: Some(invitation.inviteur),
+                },
                 Err(erreur) => return self.erreur = Some(erreur.into()),
             }
         };
         let Ok(pseudo) = choisir_pseudo(&self.pseudo) else { return };
         let (chemin, code) = (self.chemin.clone(), Zeroizing::new(self.code.clone()));
         self.attente = Some(en_fond(ui, move || {
-            Coffre::creer(&chemin, &code, Contenu::nouveau(pseudo, nouvelle_identite()?, secret_salon, relais, inviteur))
+            Coffre::creer(&chemin, &code, Contenu::nouveau(pseudo, nouvelle_identite()?, groupe))
         }));
     }
 }
 
-pub const CHOIX: [&str; 2] = ["Nouveau", "J'ai une invitation"];
+const CHOIX: [&str; 2] = ["New", "I have an invite"];
 
 impl Drop for Creation {
     fn drop(&mut self) {
@@ -334,8 +340,8 @@ impl Deverrouillage {
         let activite = if occupe { Activite::Calcul } else { Activite::Calme };
         let mut matrice = std::mem::take(&mut self.matrice);
         disposer(ui, &mut matrice, 232.0, activite, refus, |ui, matrice| {
-            let (_, place) = poser_ligne(ui, "code", !occupe, true);
-            let champ = champ_code(ui, place, &mut self.code, "Code d'accès", !occupe);
+            let (_, place) = poser_ligne(ui, "passcode", !occupe, true);
+            let champ = champ_code(ui, place, &mut self.code, "Passcode", !occupe);
             if !occupe && ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(Key::Enter)) {
                 champ.request_focus();
             }
@@ -347,12 +353,12 @@ impl Deverrouillage {
             match &self.message {
                 Some(message) if self.refuse_a.is_finite() => avertissement(ui, message, ROUGE),
                 Some(message) => paragraphe(ui, message, GRIS),
-                None if occupe => paragraphe(ui, "Ouverture du coffre.", GRIS),
-                None => paragraphe(ui, "Tape ton code pour ouvrir la clé.", GRIS),
+                None if occupe => paragraphe(ui, "Unlocking.", GRIS),
+                None => paragraphe(ui, "Type your passcode to unlock the drive.", GRIS),
             }
             ui.add_space(14.0);
             let pret = !occupe && !self.code.is_empty();
-            let ouvrir = Bouton::new("Ouvrir", Genre::Principal).actif(pret).montrer(ui).clicked();
+            let ouvrir = Bouton::new("Unlock", Genre::Principal).actif(pret).montrer(ui).clicked();
             if pret && (ouvrir || entree_pressee(ui, &champ)) {
                 let (chemin, code) = (self.chemin.clone(), Zeroizing::new(self.code.clone()));
                 self.attente = Some(en_fond(ui, move || Coffre::ouvrir(&chemin, &code)));
@@ -422,7 +428,7 @@ fn champ_code(ui: &mut Ui, place: Rect, code: &mut String, nom: &str, actif: boo
     cases(ui, place, nombre, image, if actif { BLANC } else { GRIS });
     if reponse.has_focus() {
         let x = place.left() + 2.0 + nombre.min(places_code(place)) as f32 * PAS_CASE;
-        ui.painter().vline(x, place.center().y - 9.0..=place.center().y + 9.0, Stroke::new(2.0, BLANC));
+        ui.painter().vline(x, place.center().y - 9.0..=place.center().y + 9.0, Stroke::new(pixels_entiers(ui.ctx(), 2.0), BLANC));
     }
     reponse
 }

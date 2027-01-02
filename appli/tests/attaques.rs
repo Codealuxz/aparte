@@ -28,7 +28,7 @@ fn verrouille(banc: &Banc) -> bool {
 
 fn usurpe(banc: &Banc) -> bool {
     let Ecran::Conversation(conversation) = &banc.state().ecran else { panic!("pas dans la conversation") };
-    conversation.presents.last().unwrap().usurpe
+    conversation.fil().presents.last().unwrap().usurpe
 }
 
 fn annuler(banc: &mut Banc) {
@@ -47,16 +47,16 @@ fn annuler_ne_retape_pas_le_code() {
     let dossier = tempfile::tempdir().unwrap();
     Coffre::creer(&dossier.path().join("coffre.aparte"), CODE, contenu("Norman")).unwrap();
     let mut banc = lancer(dossier.path(), 980.0, 720.0);
-    taper(&mut banc, "Code d'accès", CODE);
+    taper(&mut banc, "Passcode", CODE);
     // Il faut plus d'une seconde sans frappe pour qu'egui retienne le texte.
     banc.run_steps(80);
     banc.key_press(Key::Enter);
     jusqua(&mut banc, |b| matches!(b.state().ecran, Ecran::Conversation(_)));
-    banc.get_by_label("Verrouiller").click();
+    banc.get_by_label("Lock").click();
     jusqua(&mut banc, verrouille);
     banc.run_steps(30);
     annuler(&mut banc);
-    assert_eq!(valeur(&banc, "Code d'accès"), "", "le code est revenu sans être retapé");
+    assert_eq!(valeur(&banc, "Passcode"), "", "le code est revenu sans être retapé");
     banc.key_press(Key::Enter);
     std::thread::sleep(Duration::from_secs(2));
     banc.run_steps(5);
@@ -75,9 +75,9 @@ fn annuler_ne_ramene_pas_un_message_brule() {
     banc.run_steps(5);
     annuler(&mut banc);
     assert_eq!(valeur(&banc, "Message"), "", "un message envoyé est revenu dans la saisie");
-    banc.get_by_label("Brûler").click();
+    banc.get_by_label("Burn").click();
     banc.run_steps(30);
-    banc.get_by_label("Brûler pour tout le monde").click();
+    banc.get_by_label("Burn for everyone").click();
     banc.run_steps(30);
     annuler(&mut banc);
     assert_eq!(valeur(&banc, "Message"), "", "un message brûlé est revenu dans la saisie");
@@ -107,7 +107,7 @@ fn prendre_le_nom_d_un_autre_se_voit_toujours() {
     assert!(usurpe(&banc), "un changement de pseudo passe sans alerte");
     evenements.send(Evenement::Efface { par: [9; 8] }).unwrap();
     banc.run_steps(2);
-    banc.get_by_label_contains("Passant prend le nom Élise");
+    banc.get_by_label_contains("Passant is now using the name Élise");
     evenements.send(Evenement::Depart { id: [9; 8] }).unwrap();
     evenements.send(arrivee(1, "Élise")).unwrap();
     banc.run_steps(2);
@@ -118,13 +118,13 @@ fn prendre_le_nom_d_un_autre_se_voit_toujours() {
 fn la_confiance_ne_couvre_pas_un_nom_vole() {
     let dossier = tempfile::tempdir().unwrap();
     let mut initial = contenu("Norman");
-    initial.inviteur = Some(Adresse::de_cle(&[4; 32]));
+    initial.groupes[0].inviteur = Some(Adresse::de_cle(&[4; 32]));
     initial.retenir([1; 32], "Élise", Some(true));
     initial.retenir([2; 32], "Zina", Some(true));
     let coffre = Coffre::creer(&dossier.path().join("coffre.aparte"), CODE, initial).unwrap();
     let mut banc = lancer(dossier.path(), 980.0, 720.0);
     let (reseau, evenements, _ordres) = Reseau::factice();
-    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseau(&banc.ctx, coffre, reseau)));
+    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseaux(&banc.ctx, coffre, vec![reseau])));
     evenements.send(arrivee(4, "Élise")).unwrap();
     banc.run_steps(3);
     assert!(usurpe(&banc), "celui qui invite peut se faire passer pour un contact vérifié");
@@ -164,7 +164,7 @@ fn une_foule_d_inconnus_est_signalee_une_fois() {
     }
     evenements.send(arrivee(1, "Zina")).unwrap();
     banc.run_steps(3);
-    assert_eq!(banc.query_all_by_label_contains("Trop d'inconnus sont passés").count(), 1);
+    assert_eq!(banc.query_all_by_label_contains("Too many strangers came through").count(), 1);
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn une_alerte_ne_se_noie_pas_sous_les_messages() {
         evenements.send(message(9, "spam")).unwrap();
     }
     banc.run_steps(3);
-    banc.get_by_label_contains("sous un nom que tu connais");
+    banc.get_by_label_contains("with a name you know");
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn une_image_ne_remplace_pas_un_message_deja_lu() {
     evenements.send(Evenement::Image { de: [1; 8], id: 1, pixels: None, chiffre: Vec::new() }).unwrap();
     banc.run_steps(3);
     banc.get_by_label("Rendez-vous à midi");
-    banc.get_by_label("Image illisible, refusée");
+    banc.get_by_label("Unreadable image, rejected");
 }
 
 #[test]
@@ -201,9 +201,9 @@ fn le_brulage_d_un_autre_ne_fait_pas_oublier_les_absents() {
     let dossier = tempfile::tempdir().unwrap();
     let (mut banc, evenements, ordres) = converser(dossier.path(), 980.0, 720.0);
     let bruler = |banc: &mut Banc| {
-        banc.get_by_label("Brûler").click();
+        banc.get_by_label("Burn").click();
         banc.run_steps(3);
-        banc.get_by_label("Brûler pour tout le monde").click();
+        banc.get_by_label("Burn for everyone").click();
         banc.run_steps(3);
         ordres.try_iter().find_map(|o| if let Ordre::Effacer { chez } = o { Some(chez) } else { None }).unwrap()
     };
@@ -215,13 +215,13 @@ fn le_brulage_d_un_autre_ne_fait_pas_oublier_les_absents() {
     evenements.send(Evenement::EffaceChez { cle: [1; 32] }).unwrap();
     evenements.send(Evenement::Efface { par: [1; 8] }).unwrap();
     banc.run_steps(3);
-    banc.get_by_label("Tu as brûlé la conversation. Pas encore confirmé chez Bob");
+    banc.get_by_label("You burned the conversation. Not confirmed yet by Bob");
     assert!(bruler(&mut banc).contains(&[2; 32]), "Bob garderait tout à son retour");
     for n in [1, 2] {
         evenements.send(Evenement::EffaceChez { cle: [n; 32] }).unwrap();
     }
     banc.run_steps(3);
-    banc.get_by_label("Tu as brûlé la conversation, chez tout le monde");
+    banc.get_by_label("You burned the conversation, for everyone");
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn une_rafale_de_pseudos_n_use_pas_la_cle() {
         avant = apres;
     }
     assert_eq!(ecritures, 0, "chaque changement de pseudo écrit sur la clé");
-    banc.get_by_label("Verrouiller").click();
+    banc.get_by_label("Lock").click();
     banc.run_steps(3);
     assert_ne!(fichier(), avant, "les contacts en attente sont perdus au verrouillage");
 }
@@ -272,7 +272,7 @@ fn une_trame_fausse_ne_coupe_que_son_auteur() {
     pirate.casser();
     let suite = attendre(&victime, |e| matches!(e, Evenement::Rompu { .. } | Evenement::Lien(_)).then(|| e.clone()));
     assert_eq!(suite, Evenement::Rompu { id }, "une trame fausse coupe la victime de tout le salon");
-    amie.ordonner(Ordre::Envoyer { id: 1, texte: "toujours là ?".into() });
+    amie.ordonner(Ordre::Envoyer { id: 1, texte: "toujours là ?".into(), reponse: None });
     attendre(&victime, |e| matches!(e, Evenement::Message { id: 1, .. }).then_some(()));
 }
 
@@ -290,7 +290,7 @@ fn une_cle_n_a_qu_une_session() {
     attendre(&victime, arrive("Mallory"));
     drop(nouvelle);
     attendre(&victime, |e| matches!(e, Evenement::Depart { .. }).then_some(()));
-    victime.ordonner(Ordre::Envoyer { id: 7, texte: "il est parti".into() });
+    victime.ordonner(Ordre::Envoyer { id: 7, texte: "il est parti".into(), reponse: None });
     let lecteurs = attendre(&victime, |e| if let Evenement::Parti { id: 7, destinataires, .. } = e { Some(destinataires.clone()) } else { None });
     assert!(lecteurs.is_empty(), "un membre affiché parti lit encore");
     while let Some(paquet) = ancienne.ecouter(Duration::from_millis(400)) {
@@ -313,7 +313,7 @@ fn un_bavard_est_ignore_sans_couper_la_victime() {
         .collect();
     for tour in 0..150 {
         for pirate in &mut pirates {
-            pirate.dire(&Paquet::Message { id: tour, texte: "spam".into() });
+            pirate.dire(&Paquet::Message { id: tour, texte: "spam".into(), reponse: None });
         }
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -385,7 +385,7 @@ fn un_faux_relais_ne_remplace_pas_un_membre() {
                 break;
             }
         }
-        let bonjour = session.envoyer(&Paquet::Bonjour { pseudo: "Alice".into(), images: true }).unwrap();
+        let bonjour = session.envoyer(&Paquet::Bonjour { pseudo: "Alice".into(), images: true, gestes: true }).unwrap();
         prise.send(Trame::Binary([&[1; 8], &bonjour[..]].concat().into())).unwrap();
         for annonce in suite {
             prise.send(Trame::text(annonce)).unwrap();
@@ -449,7 +449,7 @@ fn une_image_arrive_entiere_a_onze_membres_sans_rien_couper() {
     let debut = Instant::now();
     alice.ordonner(Ordre::Image { id: 1, jpeg });
     std::thread::sleep(Duration::from_millis(600));
-    alice.ordonner(Ordre::Envoyer { id: 2, texte: "pendant ce temps".into() });
+    alice.ordonner(Ordre::Envoyer { id: 2, texte: "pendant ce temps".into(), reponse: None });
     let delais: Vec<(Duration, Duration, Reseau)> = std::thread::scope(|portee| {
         let lecteurs: Vec<_> = membres
             .into_iter()
@@ -574,7 +574,7 @@ fn images_piegees_ou_abandonnees() {
     let mut vus = Vec::new();
     attendre(&victime, |e| matches!(e, Evenement::Image { id: 7, pixels: None, .. }).then_some(()));
     pirate.dire(&morceau(6, 1, 50_000, &plein));
-    pirate.dire(&Paquet::Message { id: 8, texte: "fini".into() });
+    pirate.dire(&Paquet::Message { id: 8, texte: "fini".into(), reponse: None });
     loop {
         let evenement = victime.evenements.recv_timeout(Duration::from_secs(5)).unwrap();
         if matches!(evenement, Evenement::Message { id: 8, .. }) {
@@ -586,7 +586,7 @@ fn images_piegees_ou_abandonnees() {
 
     // Un membre qui n'accuse jamais réception ne reçoit qu'un début d'image, et ne bloque pas les messages.
     victime.ordonner(Ordre::Image { id: 20, jpeg: photo(1200, 800) });
-    victime.ordonner(Ordre::Envoyer { id: 21, texte: "ça passe".into() });
+    victime.ordonner(Ordre::Envoyer { id: 21, texte: "ça passe".into(), reponse: None });
     let (mut morceaux, mut message) = (0, false);
     while let Some(paquet) = pirate.ecouter(Duration::from_millis(600)) {
         morceaux += u32::from(matches!(paquet, Paquet::Image { .. }));
@@ -601,7 +601,7 @@ fn une_ancienne_version_garde_son_lien() {
     let (victime, _) = entrer(&relais.1, "Récente", secret);
     connecte(&victime);
     let mut ancienne = Pirate::entrer(&relais.1, secret, &contenu("Ancienne").cle_privee);
-    ancienne.dire(&Paquet::Bonjour { pseudo: "Ancienne".into(), images: false });
+    ancienne.dire(&Paquet::Bonjour { pseudo: "Ancienne".into(), images: false, gestes: false });
     attendre(&victime, arrive("Ancienne"));
     victime.ordonner(Ordre::Image { id: 30, jpeg: photo(200, 100) });
     ancienne.dire(&Paquet::Effacer);

@@ -30,7 +30,7 @@ fn avancer(banc: &mut Banc, duree: Duration) {
 }
 
 fn suite(banc: &mut Banc) {
-    banc.get_by_label("Continuer").click();
+    banc.get_by_label("Continue").click();
     banc.run_steps(3);
 }
 
@@ -41,65 +41,65 @@ fn preparer_la_cle_puis_la_rouvrir() {
     avancer(&mut banc, Duration::from_millis(1100));
     apercu(&mut banc, "01-creation-vide");
     suite(&mut banc);
-    banc.get_by_label_contains("Il faut un pseudo");
-    taper(&mut banc, "Pseudo", "Norman");
+    banc.get_by_label_contains("You need a name");
+    taper(&mut banc, "Name", "Norman");
     suite(&mut banc);
-    taper(&mut banc, "Code d'accès", "court");
+    taper(&mut banc, "Passcode", "court");
     suite(&mut banc);
-    banc.get_by_label("Trop court : 5 sur 8 caractères.");
+    banc.get_by_label("Too short: 5 of 8 characters.");
     apercu(&mut banc, "02-creation-erreur");
-    remplacer(&mut banc, "Code d'accès", "12345678");
+    remplacer(&mut banc, "Passcode", "12345678");
     suite(&mut banc);
-    banc.get_by_label_contains("Trop facile à deviner");
-    remplacer(&mut banc, "Code d'accès", CODE);
+    banc.get_by_label_contains("Too easy to guess");
+    remplacer(&mut banc, "Passcode", CODE);
     banc.key_press(Key::Enter);
     banc.run_steps(3);
-    taper(&mut banc, "Le même code, encore une fois", "pluie tambour 43");
+    taper(&mut banc, "Same passcode again", "pluie tambour 43");
     suite(&mut banc);
-    banc.get_by_label("Les deux codes sont différents.");
-    remplacer(&mut banc, "Le même code, encore une fois", CODE);
+    banc.get_by_label("The two passcodes don't match.");
+    remplacer(&mut banc, "Same passcode again", CODE);
     suite(&mut banc);
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "03-creation-salon");
     banc.key_press(Key::Enter);
     banc.run_steps(3);
     // Un code modifié après coup doit être confirmé de nouveau.
-    banc.get_by_label("Modifier : Code d'accès").click();
+    banc.get_by_label("Edit: Passcode").click();
     banc.run_steps(3);
-    remplacer(&mut banc, "Code d'accès", "canal portail lumiere");
+    remplacer(&mut banc, "Passcode", "canal portail lumiere");
     suite(&mut banc);
     suite(&mut banc);
-    banc.get_by_label("Les deux codes sont différents.");
-    banc.get_by_label("Modifier : Code d'accès").click();
+    banc.get_by_label("The two passcodes don't match.");
+    banc.get_by_label("Edit: Passcode").click();
     banc.run_steps(3);
-    remplacer(&mut banc, "Code d'accès", CODE);
+    remplacer(&mut banc, "Passcode", CODE);
     for _ in 0..3 {
         suite(&mut banc);
     }
     // Un relais local fermé : le test ne sort jamais de la machine.
-    remplacer(&mut banc, "Serveur relais", "ws://127.0.0.1:9");
+    remplacer(&mut banc, "Relay server", "ws://127.0.0.1:9");
     apercu(&mut banc, "03-creation-remplie");
     assert!(!dossier.path().join("coffre.aparte").exists());
-    banc.get_by_label("Préparer la clé").click();
+    banc.get_by_label("Set up drive").click();
     avancer(&mut banc, Duration::from_millis(120));
     apercu(&mut banc, "03-creation-calcul");
     jusqua(&mut banc, |b| matches!(b.state().ecran, Ecran::Conversation(_)));
-    jusqua(&mut banc, |b| b.query_by_label_contains("Le relais ne répond pas").is_some());
+    jusqua(&mut banc, |b| b.query_by_label_contains("The relay isn't responding").is_some());
     apercu(&mut banc, "04-relais-absent");
-    banc.get_by_label("Verrouiller").click();
+    banc.get_by_label("Lock").click();
     jusqua(&mut banc, |b| matches!(b.state().ecran, Ecran::Deverrouillage(_)));
     avancer(&mut banc, Duration::from_millis(1100));
     apercu(&mut banc, "05-code-vide");
 
-    taper(&mut banc, "Code d'accès", "mauvais");
+    taper(&mut banc, "Passcode", "mauvais");
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "06-code-tape");
     banc.key_press(Key::Enter);
-    jusqua(&mut banc, |b| b.query_by_label("Code refusé.").is_some());
+    jusqua(&mut banc, |b| b.query_by_label("Wrong passcode.").is_some());
     apercu(&mut banc, "07-code-refuse");
     avancer(&mut banc, Duration::from_millis(600));
-    taper(&mut banc, "Code d'accès", CODE);
-    banc.get_by_label("Ouvrir").click();
+    taper(&mut banc, "Passcode", CODE);
+    banc.get_by_label("Unlock").click();
     jusqua(&mut banc, |b| matches!(b.state().ecran, Ecran::Conversation(_)));
 }
 
@@ -122,7 +122,7 @@ fn discuter_brouiller_bruler() {
     taper(&mut banc, "Message", "J'y suis dans dix minutes. Garde la lumière éteinte.");
     banc.key_press(Key::Enter);
     banc.run_steps(3);
-    let Ok(Ordre::Envoyer { id, texte }) = ordres.try_recv() else { panic!("rien n'est parti") };
+    let Some((id, texte)) = ordres.try_iter().find_map(|o| if let Ordre::Envoyer { id, texte, .. } = o { Some((id, texte)) } else { None }) else { panic!("rien n'est parti") };
     assert_eq!(texte, "J'y suis dans dix minutes. Garde la lumière éteinte.");
     evenements.send(Evenement::Parti { id, chiffre: (0..=255).collect(), destinataires: vec![[1; 8], [2; 8]] }).unwrap();
     evenements.send(Evenement::Recu { de: [1; 8], id }).unwrap();
@@ -137,25 +137,25 @@ fn discuter_brouiller_bruler() {
     banc.input_mut().focused = true;
     avancer(&mut banc, Duration::from_millis(500));
 
-    banc.get_by_label("Inviter").click();
+    banc.get_by_label("Invite").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "14-inviter");
     banc.key_press(Key::Escape);
     avancer(&mut banc, Duration::from_millis(200));
-    banc.get_by_label("Brûler").click();
+    banc.get_by_label("Burn").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "15-bruler");
-    banc.get_by_label("Brûler pour tout le monde").click();
+    banc.get_by_label("Burn for everyone").click();
     banc.run_steps(3);
     assert!(matches!(ordres.try_recv(), Ok(Ordre::Effacer { chez }) if chez == [[1; 32], [2; 32]]));
     assert!(banc.query_by_label("Reçu. Je coupe mon téléphone.").is_none());
-    banc.get_by_label("Tu as brûlé la conversation. Pas encore confirmé chez Élise, Zina");
+    banc.get_by_label("You burned the conversation. Not confirmed yet by Élise, Zina");
     avancer(&mut banc, Duration::from_millis(900));
     apercu(&mut banc, "15-brule");
     evenements.send(Evenement::EffaceChez { cle: [1; 32] }).unwrap();
     evenements.send(Evenement::EffaceChez { cle: [2; 32] }).unwrap();
     banc.run_steps(3);
-    banc.get_by_label("Tu as brûlé la conversation, chez tout le monde");
+    banc.get_by_label("You burned the conversation, for everyone");
 }
 
 #[test]
@@ -167,11 +167,11 @@ fn usurpation_signalee_et_depart() {
     evenements.send(arrivee(9, "élise")).unwrap();
     banc.run_steps(3);
     assert_eq!(presents(&banc), 1);
-    banc.get_by_label_contains("avec une autre adresse");
+    banc.get_by_label_contains("but a different address");
     evenements.send(message(9, "C'est moi, j'ai changé de clé.")).unwrap();
     avancer(&mut banc, Duration::from_millis(900));
     apercu(&mut banc, "16-usurpation");
-    banc.get_by_label("Verrouiller").click();
+    banc.get_by_label("Lock").click();
     banc.run_steps(3);
     assert_eq!(relire(dossier.path()).connus.len(), 1, "l'imposteur ne doit pas remplacer Élise");
 }
@@ -180,17 +180,17 @@ fn usurpation_signalee_et_depart() {
 fn reglages() {
     let dossier = tempfile::tempdir().unwrap();
     let (mut banc, _evenements, ordres) = converser(dossier.path(), 980.0, 720.0);
-    banc.get_by_label("Réglages").click();
+    banc.get_by_label("Settings").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "17-reglages");
-    taper(&mut banc, "Pseudo", "2");
-    banc.get_by_label("Changer le pseudo").click();
+    taper(&mut banc, "Name", "2");
+    banc.get_by_label("Change name").click();
     banc.run_steps(3);
     assert!(matches!(ordres.try_recv(), Ok(Ordre::Pseudo(p)) if p == "Norman2"));
-    banc.get_by_label("Réduire les animations").scroll_to_me();
+    banc.get_by_label("Reduce motion").scroll_to_me();
     avancer(&mut banc, Duration::from_millis(400));
     apercu(&mut banc, "17-reglages-bas");
-    banc.get_by_label("Réduire les animations").click();
+    banc.get_by_label("Reduce motion").click();
     banc.run_steps(3);
     let relu = Coffre::ouvrir(&dossier.path().join("coffre.aparte"), CODE).unwrap();
     assert!(relu.contenu.animations_reduites);
@@ -232,12 +232,12 @@ fn petite_fenetre() {
     evenements.send(message(1, "Le portail côté canal est ouvert jusqu'à 21 h, après il faut faire le tour.")).unwrap();
     avancer(&mut banc, Duration::from_millis(1100));
     apercu(&mut banc, "21-petit-conversation");
-    banc.get_by_label("Réglages").click();
+    banc.get_by_label("Settings").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "22-petit-reglages");
     banc.key_press(Key::Escape);
     avancer(&mut banc, Duration::from_millis(200));
-    banc.get_by_label("Adresse : Élise").click();
+    banc.get_by_label("Address: Élise").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "23-petit-fiche");
 }
@@ -254,28 +254,28 @@ fn verifier_une_adresse() {
     evenements.send(arrivee(2, "Zina")).unwrap();
     evenements.send(message(1, "Salut, c'est Élise.")).unwrap();
     avancer(&mut banc, Duration::from_millis(900));
-    banc.get_by_label("Élise, à vérifier").click();
+    banc.get_by_label("Élise, unverified").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "30-fiche-a-verifier");
 
     let bonne = Adresse::de_cle(&[1; 32]).to_string();
-    taper(&mut banc, "Adresse reçue", &bonne[..40]);
-    banc.get_by_label("Vérifier").click();
+    taper(&mut banc, "Address they gave you", &bonne[..40]);
+    banc.get_by_label("Verify").click();
     banc.run_steps(3);
-    banc.get_by_label("Cette adresse est incomplète ou contient une faute.");
-    remplacer(&mut banc, "Adresse reçue", &Adresse::de_cle(&[2; 32]).to_string());
-    banc.get_by_label("Vérifier").click();
+    banc.get_by_label("This address is incomplete or has a typo.");
+    remplacer(&mut banc, "Address they gave you", &Adresse::de_cle(&[2; 32]).to_string());
+    banc.get_by_label("Verify").click();
     banc.run_steps(3);
-    banc.get_by_label_contains("Ce n'est pas la même adresse");
-    assert!(banc.query_by_label_contains("Comparée à l'œil").is_none());
+    banc.get_by_label_contains("That's not the same address");
+    assert!(banc.query_by_label_contains("I compared them").is_none());
     avancer(&mut banc, Duration::from_millis(200));
     apercu(&mut banc, "31-mauvaise-adresse");
     assert!(!relire(dossier.path()).verifie(&[1; 32]));
 
-    remplacer(&mut banc, "Adresse reçue", &bonne);
+    remplacer(&mut banc, "Address they gave you", &bonne);
     banc.key_press(Key::Enter);
     banc.run_steps(3);
-    banc.get_by_label_contains("Adresse vérifiée.");
+    banc.get_by_label_contains("Address verified.");
     avancer(&mut banc, Duration::from_millis(200));
     apercu(&mut banc, "32-adresse-verifiee");
     assert!(relire(dossier.path()).verifie(&[1; 32]));
@@ -287,16 +287,16 @@ fn verifier_une_adresse() {
     evenements.send(Evenement::Depart { id: [1; 8] }).unwrap();
     evenements.send(arrivee(1, "Élise B")).unwrap();
     banc.run_steps(3);
-    banc.get_by_label("Élise B a rejoint le salon, adresse vérifiée");
+    banc.get_by_label("Élise B joined the group, address verified");
 
     let moi = Adresse::de_cle(&relire(dossier.path()).cle_publique);
-    banc.get_by_label(&format!("Norman, {}", moi.courte())).click();
+    banc.get_by_label(&format!("Me, {}", moi.courte())).click();
     avancer(&mut banc, Duration::from_millis(300));
     banc.get_by_label(&moi.to_string());
     apercu(&mut banc, "34-mon-adresse");
-    banc.get_by_label("Copier mon adresse").click();
+    banc.get_by_label("Copy my address").click();
     banc.run_steps(3);
-    banc.get_by_label("Adresse copiée");
+    banc.get_by_label("Address copied");
 }
 
 #[test]
@@ -308,33 +308,33 @@ fn pseudo_vole_puis_blanchi() {
     evenements.send(arrivee(9, "Élise")).unwrap();
     evenements.send(message(9, "J'ai changé de clé.")).unwrap();
     avancer(&mut banc, Duration::from_millis(900));
-    banc.get_by_label("Adresse : Élise").click();
+    banc.get_by_label("Address: Élise").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "35-fiche-usurpe");
-    banc.get_by_label("Comparée à l'œil, c'est la même").click();
+    banc.get_by_label("I compared them, they match").click();
     banc.run_steps(3);
     assert!(relire(dossier.path()).verifie(&[9; 32]));
     banc.key_press(Key::Escape);
     banc.run_steps(3);
-    assert!(banc.query_by_label("Élise, autre adresse").is_none());
+    assert!(banc.query_by_label("Élise, different address").is_none());
 }
 
 #[test]
 fn celui_qui_invite_est_verifie_d_office() {
     let dossier = tempfile::tempdir().unwrap();
     let mut avec_invitation = contenu("Norman");
-    avec_invitation.inviteur = Some(Adresse::de_cle(&[4; 32]));
+    avec_invitation.groupes[0].inviteur = Some(Adresse::de_cle(&[4; 32]));
     let coffre = Coffre::creer(&dossier.path().join("coffre.aparte"), CODE, avec_invitation).unwrap();
     let mut banc = lancer(dossier.path(), 980.0, 720.0);
     let (reseau, evenements, _ordres) = Reseau::factice();
-    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseau(&banc.ctx, coffre, reseau)));
+    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseaux(&banc.ctx, coffre, vec![reseau])));
     evenements.send(arrivee(3, "Inconnu")).unwrap();
     evenements.send(arrivee(4, "Zina")).unwrap();
     banc.run_steps(3);
-    banc.get_by_label("Inconnu a rejoint le salon");
-    banc.get_by_label("Zina a rejoint le salon, adresse vérifiée");
+    banc.get_by_label("Inconnu joined the group");
+    banc.get_by_label("Zina joined the group, address verified");
     let relu = relire(dossier.path());
-    assert!(relu.verifie(&[4; 32]) && !relu.verifie(&[3; 32]) && relu.inviteur.is_none());
+    assert!(relu.verifie(&[4; 32]) && !relu.verifie(&[3; 32]) && relu.groupes[0].inviteur.is_none());
 }
 
 fn pixels(largeur: usize, hauteur: usize) -> Arc<ColorImage> {
@@ -370,7 +370,7 @@ fn choisir_et_envoyer_une_image() {
     evenements.send(arrivee(1, "Élise")).unwrap();
     evenements.send(arrivee(2, "Zina")).unwrap();
     banc.run_steps(3);
-    banc.get_by_label("Envoyer une image").click();
+    banc.get_by_label("Send an image").click();
     jusqua(&mut banc, |b| b.query_by_label("portail du canal.png").is_some());
     assert!(banc.query_by_label("notes.txt").is_none() && banc.query_by_label("coffre.aparte").is_none());
     avancer(&mut banc, Duration::from_millis(300));
@@ -381,23 +381,23 @@ fn choisir_et_envoyer_une_image() {
     avancer(&mut banc, Duration::from_millis(200));
     apercu(&mut banc, "41-image-500-fichiers");
     assert!(banc.query_by_label_contains("photo 400").is_none(), "la liste ne doit dessiner que ce qui se voit");
-    banc.get_by_label("Dossier parent").click();
+    banc.get_by_label("Parent folder").click();
     jusqua(&mut banc, |b| b.query_by_label("vide").is_some());
     banc.get_by_label("vide").click();
-    jusqua(&mut banc, |b| b.query_by_label("Aucune image dans ce dossier.").is_some());
+    jusqua(&mut banc, |b| b.query_by_label("No images in this folder.").is_some());
     apercu(&mut banc, "42-image-dossier-vide");
-    banc.get_by_label("Dossier parent").click();
+    banc.get_by_label("Parent folder").click();
     jusqua(&mut banc, |b| b.query_by_label("fausse.jpg").is_some());
     banc.get_by_label("fausse.jpg").click();
-    jusqua(&mut banc, |b| b.query_by_label_contains("Image illisible").is_some());
+    jusqua(&mut banc, |b| b.query_by_label_contains("Can't read this image").is_some());
     avancer(&mut banc, Duration::from_millis(200));
     apercu(&mut banc, "43-image-refusee");
 
     banc.get_by_label("portail du canal.png").click();
-    jusqua(&mut banc, |b| b.query_by_label("Envoyer l'image").is_some());
+    jusqua(&mut banc, |b| b.query_by_label("Send image").is_some());
     avancer(&mut banc, Duration::from_millis(200));
     apercu(&mut banc, "44-image-relecture");
-    banc.get_by_label("Envoyer l'image").click();
+    banc.get_by_label("Send image").click();
     banc.run_steps(3);
     let Ok(Ordre::Image { id, jpeg }) = ordres.try_recv() else { panic!("aucune image n'est partie") };
     assert!(jpeg.starts_with(&[0xFF, 0xD8]));
@@ -422,14 +422,14 @@ fn choisir_et_envoyer_une_image() {
     banc.input_mut().focused = true;
     avancer(&mut banc, Duration::from_millis(500));
 
-    banc.get_by_label("Agrandir l'image de Élise").click();
+    banc.get_by_label("Enlarge the image from Élise").click();
     avancer(&mut banc, Duration::from_millis(300));
-    banc.get_by_label("Refermer l'image");
+    banc.get_by_label("Close the image");
     apercu(&mut banc, "49-image-agrandie");
     // L'image ouverte en grand disparaît aussi quand quelqu'un brûle tout.
     evenements.send(Evenement::Efface { par: [2; 8] }).unwrap();
     banc.run_steps(3);
-    assert!(banc.query_by_label("Refermer l'image").is_none() && banc.query_by_label_contains("Agrandir l'image").is_none());
+    assert!(banc.query_by_label("Close the image").is_none() && banc.query_by_label_contains("Enlarge the image").is_none());
 }
 
 #[test]
@@ -439,18 +439,18 @@ fn images_collees_interrompues_et_en_petit() {
     // Seul dans le salon, coller une image n'ouvre rien.
     banc.input_mut().events.push(Event::PasteImage(pixels(300, 200)));
     banc.run_steps(3);
-    assert!(banc.query_by_label("Envoyer l'image").is_none());
+    assert!(banc.query_by_label("Send image").is_none());
     evenements.send(arrivee(1, "Élise")).unwrap();
     banc.run_steps(3);
     banc.input_mut().events.push(Event::PasteImage(pixels(300, 200)));
-    jusqua(&mut banc, |b| b.query_by_label("Envoyer l'image").is_some());
+    jusqua(&mut banc, |b| b.query_by_label("Send image").is_some());
     avancer(&mut banc, Duration::from_millis(200));
     apercu(&mut banc, "50-petit-relecture");
-    banc.get_by_label("Choisir une autre image").click();
+    banc.get_by_label("Pick another image").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "51-petit-choix");
     banc.input_mut().events.push(Event::PasteImage(pixels(900, 300)));
-    jusqua(&mut banc, |b| b.query_by_label("Envoyer l'image").is_some());
+    jusqua(&mut banc, |b| b.query_by_label("Send image").is_some());
     banc.key_press(Key::Enter);
     banc.run_steps(3);
     assert!(matches!(ordres.try_recv(), Ok(Ordre::Image { .. })));
@@ -458,16 +458,16 @@ fn images_collees_interrompues_et_en_petit() {
     evenements.send(Evenement::Image { de: [1; 8], id: 6, pixels: None, chiffre: vec![] }).unwrap();
     evenements.send(Evenement::Transfert { de: Some([1; 8]), id: 7, part: 0.3 }).unwrap();
     avancer(&mut banc, Duration::from_millis(900));
-    banc.get_by_label("Image illisible, refusée");
+    banc.get_by_label("Unreadable image, rejected");
     apercu(&mut banc, "52-petit-images");
     evenements.send(Evenement::Depart { id: [1; 8] }).unwrap();
     banc.run_steps(3);
-    banc.get_by_label("Image interrompue");
+    banc.get_by_label("Image interrupted");
 
     evenements.send(arrivee(1, "Élise")).unwrap();
     for n in 100..130 {
         evenements.send(Evenement::Image { de: [1; 8], id: n, pixels: Some(pixels(40, 40)), chiffre: vec![] }).unwrap();
     }
     banc.run_steps(3);
-    assert_eq!(banc.query_all_by_label("Agrandir l'image de Élise").count(), 16, "trop d'images gardées en mémoire");
+    assert_eq!(banc.query_all_by_label("Enlarge the image from Élise").count(), 16, "trop d'images gardées en mémoire");
 }

@@ -1,25 +1,21 @@
-//! Choisir une image : la glisser, la coller, ou la prendre dans un dossier. Le sélecteur du système garderait le nom
-//! des fichiers ouverts dans l'historique de l'ordinateur, d'où cette liste maison.
+//! Choisir une image : la glisser, la coller, ou la prendre dans un dossier.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use eframe::egui::{
-    self, Align, Align2, ColorImage, CursorIcon, ImageData, Key, Layout, Modal, Painter, Rect, Role, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui,
-    Vec2, WidgetInfo, pos2, vec2,
+    self, ColorImage, CursorIcon, ImageData, Key, Modal, Painter, Rect, Role, Sense, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use super::entree::en_fond;
+use super::explorateur::{Cherche, Choix, Explorateur};
 use super::matrice::{brasser, peindre_octet};
 use super::panneaux::Suite;
 use super::theme::*;
-use crate::photo::{Photo, Source, est_une_image, preparer};
-
-const ENTREES_MAX: usize = 5000;
-const LIGNE: f32 = 34.0;
+use crate::photo::{Photo, Source, preparer};
 
 /// Une image à l'écran. Elle ne passe à la carte graphique que lorsqu'elle est peinte : fenêtre cachée, egui garde tout ce
 /// qu'on lui confie, même retiré ensuite, et un membre pourrait remplir la mémoire à coups d'images.
@@ -86,44 +82,26 @@ pub fn agrandir(ui: &Ui, vue: &Vue, lisible: bool) -> Suite {
     let ecran = ui.ctx().content_rect().size();
     let fenetre = Modal::new(egui::Id::unique("image-agrandie"))
         .backdrop_color(egui::Color32::from_black_alpha(225))
-        .frame(egui::Frame::NONE.stroke(Stroke::new(1.0, TRAIT)))
+        .frame(egui::Frame::NONE.stroke(trait_net(ui.ctx(), TRAIT)))
         .show(ui.ctx(), |ui| {
             let (rect, reponse) = ui.allocate_exact_size(vue.ajuster(ecran - vec2(48.0, 96.0)), Sense::click());
             vue.peindre(ui.painter(), rect, if lisible { 1.0 } else { 0.0 }, &[]);
-            reponse.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Refermer l'image"));
+            reponse.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close the image"));
             reponse.on_hover_cursor(CursorIcon::ZoomOut).clicked()
         });
     if fenetre.inner || fenetre.should_close() { Suite::Fermer } else { Suite::Rester }
 }
 
-struct Entree {
-    nom: String,
-    dossier: bool,
-}
-
 pub struct Images {
-    cle: PathBuf,
-    dossier: PathBuf,
-    entrees: Result<Vec<Entree>, &'static str>,
-    lecture: Option<Receiver<Result<Vec<Entree>, &'static str>>>,
+    explorateur: Explorateur,
     preparation: Option<Receiver<Result<Photo, String>>>,
     prete: Option<(Photo, Vue)>,
     erreur: Option<String>,
 }
 
 impl Images {
-    /// `cle` est le dossier du coffre : on y cherche d'abord, une image posée là ne laisse rien sur l'ordinateur.
     pub fn new(ui: &Ui, cle: &Path) -> Self {
-        let mut images = Self { cle: cle.to_owned(), dossier: PathBuf::new(), entrees: Ok(Vec::new()), lecture: None, preparation: None, prete: None, erreur: None };
-        images.ouvrir(ui, cle.to_owned());
-        images
-    }
-
-    fn ouvrir(&mut self, ui: &Ui, dossier: PathBuf) {
-        self.erreur = None;
-        self.dossier.clone_from(&dossier);
-        // Au premier accès, macOS demande l'autorisation et bloque la lecture jusqu'à la réponse.
-        self.lecture = Some(en_fond(ui, move || lister(&dossier)));
+        Self { explorateur: Explorateur::new(ui, cle, Cherche::Image), preparation: None, prete: None, erreur: None }
     }
 
     pub fn preparer(&mut self, ui: &Ui, source: Source) {
@@ -133,10 +111,6 @@ impl Images {
     }
 
     fn relever(&mut self) {
-        if let Some(entrees) = self.lecture.as_ref().and_then(|l| l.try_recv().ok()) {
-            self.lecture = None;
-            self.entrees = entrees;
-        }
         if let Some(resultat) = self.preparation.as_ref().and_then(|p| p.try_recv().ok()) {
             self.preparation = None;
             match resultat {
@@ -156,66 +130,20 @@ impl Images {
             return self.relire(ui, destinataires, lisible);
         }
         let raccourci = if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" };
-        paragraphe(ui, &format!("Glisse une image dans la fenêtre, colle-la avec {raccourci}, ou choisis-la ici."), GRIS);
+        paragraphe(ui, &format!("Drop an image on the window, paste it with {raccourci}, or pick it here."), GRIS);
         if self.preparation.is_some() {
-            paragraphe(ui, "Préparation de l'image.", BLANC);
+            paragraphe(ui, "Getting the image ready.", BLANC);
             return Suite::Rester;
         }
         if let Some(erreur) = &self.erreur {
             avertissement(ui, erreur, ROUGE);
         }
-        let mut aller = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (nom, dossier) in raccourcis(&self.cle) {
-                let genre = if self.dossier == dossier { Genre::Principal } else { Genre::Discret };
-                if Bouton::new(nom, genre).encadre().montrer(ui).clicked() {
-                    aller = Some(dossier);
-                }
-            }
-        });
-        let hauteur = (ui.ctx().content_rect().height() - 440.0).clamp(LIGNE * 4.0, LIGNE * 8.0);
-        let choisi = ui.allocate_ui_with_layout(vec2(ui.available_width(), hauteur), Layout::top_down(Align::Min), |ui| self.liste(ui, hauteur)).inner;
-        match choisi {
-            Some(chemin) if est_une_image(&chemin) => self.preparer(ui, Source::Fichier(chemin)),
-            Some(dossier) => aller = Some(dossier),
-            None => {}
-        }
-        if let Some(dossier) = aller {
-            self.ouvrir(ui, dossier);
+        match self.explorateur.montrer(ui, 440.0) {
+            Choix::Fichier(chemin) => self.preparer(ui, Source::Fichier(chemin)),
+            Choix::Ailleurs => self.erreur = None,
+            Choix::Aucun => {}
         }
         Suite::Rester
-    }
-
-    fn liste(&self, ui: &mut Ui, hauteur: f32) -> Option<PathBuf> {
-        ui.set_min_height(hauteur);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let mut choisi = None;
-        let entrees = match (&self.lecture, &self.entrees) {
-            (Some(_), _) => return dire(ui, "Lecture du dossier."),
-            (None, Err(erreur)) => {
-                avertissement(ui, erreur, ROUGE);
-                &Vec::new()
-            }
-            (None, Ok(entrees)) => entrees,
-        };
-        if let Some(parent) = self.dossier.parent()
-            && ligne(ui, icone::retour(), "Dossier parent", GRIS)
-        {
-            choisi = Some(parent.to_owned());
-        }
-        if entrees.is_empty() {
-            return if self.entrees.is_ok() { dire(ui, "Aucune image dans ce dossier.").or(choisi) } else { choisi };
-        }
-        ScrollArea::vertical().id_salt(&self.dossier).auto_shrink(false).max_height(hauteur - LIGNE).show_rows(ui, LIGNE, entrees.len(), |ui, visibles| {
-            for entree in &entrees[visibles] {
-                let source = if entree.dossier { icone::dossier() } else { icone::image() };
-                if ligne(ui, source, &entree.nom, BLANC) {
-                    choisi = Some(self.dossier.join(&entree.nom));
-                }
-            }
-        });
-        choisi
     }
 
     /// Un dernier regard avant l'envoi : une image partie ne se rattrape pas.
@@ -223,19 +151,19 @@ impl Images {
         let Some((photo, vue)) = &self.prete else { return Suite::Rester };
         let place = vec2(ui.available_width(), (ui.ctx().content_rect().height() - 400.0).clamp(120.0, 320.0));
         let (cadre, reponse) = ui.allocate_exact_size(place, Sense::hover());
-        ui.painter().rect_stroke(cadre, 0.0, Stroke::new(1.0, TRAIT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(cadre, 0.0, trait_net(ui.ctx(), TRAIT), egui::StrokeKind::Inside);
         vue.peindre(ui.painter(), Rect::from_center_size(cadre.center(), vue.ajuster(place - Vec2::splat(2.0))), if lisible { 1.0 } else { 0.0 }, &photo.jpeg);
-        reponse.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Aperçu de l'image"));
+        reponse.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Image preview"));
         let [largeur, hauteur] = photo.pixels.resolution();
-        paragraphe(ui, &format!("{largeur} × {hauteur}, {} Ko. Position, date et appareil ont été retirés.", photo.jpeg.len().div_ceil(1024)), GRIS);
+        paragraphe(ui, &format!("{largeur} × {hauteur}, {} KB. Location, date and device have been removed.", photo.jpeg.len().div_ceil(1024)), GRIS);
         if destinataires == 0 {
-            paragraphe(ui, "Personne n'est là pour la recevoir.", GRIS);
+            paragraphe(ui, "No one is here to receive it.", GRIS);
         }
         let (mut envoyer, mut changer) = (false, false);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-            envoyer = Bouton::new("Envoyer l'image", Genre::Principal).actif(destinataires > 0).montrer(ui).clicked() || ui.input(|i| i.key_pressed(Key::Enter));
-            changer = Bouton::new("Choisir une autre image", Genre::Discret).encadre().montrer(ui).clicked();
+            envoyer = Bouton::new("Send image", Genre::Principal).actif(destinataires > 0).montrer(ui).clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+            changer = Bouton::new("Pick another image", Genre::Discret).encadre().montrer(ui).clicked();
         });
         if changer {
             self.prete = None;
@@ -244,47 +172,6 @@ impl Images {
         }
         Suite::Rester
     }
-}
-
-fn dire(ui: &mut Ui, texte: &str) -> Option<PathBuf> {
-    ui.add_space(8.0);
-    paragraphe(ui, texte, GRIS);
-    None
-}
-
-fn ligne(ui: &mut Ui, source: egui::ImageSource<'static>, nom: &str, couleur: egui::Color32) -> bool {
-    let (rect, reponse) = ui.allocate_exact_size(vec2(ui.available_width(), LIGNE), Sense::click());
-    let survol = ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus());
-    ui.painter().rect_filled(rect, 0.0, NOIR.lerp_to_gamma(ETEINT, survol));
-    peindre_icone(ui, source, pos2(rect.left() + 16.0, rect.center().y), 18.0, couleur);
-    ecrire_ligne(ui, pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, nom, mono(14.0), couleur, rect.width() - 46.0);
-    reponse.widget_info(|| WidgetInfo::labeled(Role::Button, true, nom));
-    reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
-}
-
-fn raccourcis(cle: &Path) -> Vec<(&'static str, PathBuf)> {
-    // Sous Linux, ces dossiers portent leur nom traduit.
-    const LIEUX: [(&str, &[&str]); 3] = [("Bureau", &["Desktop", "Bureau"]), ("Téléchargements", &["Downloads", "Téléchargements"]), ("Images", &["Pictures", "Images"])];
-    let maison = std::env::home_dir().unwrap_or_default();
-    let trouver = |noms: &[&str]| noms.iter().map(|nom| maison.join(nom)).find(|chemin| chemin.is_dir());
-    std::iter::once(("Clé", cle.to_owned())).chain(LIEUX.iter().filter_map(|(libelle, noms)| Some((*libelle, trouver(noms)?)))).collect()
-}
-
-fn lister(dossier: &Path) -> Result<Vec<Entree>, &'static str> {
-    let mut entrees: Vec<Entree> = std::fs::read_dir(dossier)
-        .map_err(|_| "Impossible de lire ce dossier.")?
-        .flatten()
-        .filter_map(|entree| {
-            let nom = entree.file_name().into_string().ok()?;
-            let chemin = entree.path();
-            let dossier = chemin.is_dir();
-            let utile = if dossier { !nom.ends_with(".app") } else { est_une_image(&chemin) };
-            (utile && !nom.starts_with(['.', '$'])).then_some(Entree { nom, dossier })
-        })
-        .take(ENTREES_MAX)
-        .collect();
-    entrees.sort_by_cached_key(|e| (!e.dossier, e.nom.to_lowercase()));
-    Ok(entrees)
 }
 
 #[cfg(test)]

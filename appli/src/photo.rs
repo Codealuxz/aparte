@@ -2,7 +2,7 @@
 //! À l'arrivée, elles sont relues avec des limites strictes. Rien n'est jamais écrit sur le disque.
 
 use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::{BufRead, BufReader, Cursor, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ pub const COTE_MAX: u32 = 1600;
 pub const TAILLE_MAX: usize = 700 * 1024;
 pub const EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "gif"];
 
-const TAILLE_MAX_SOURCE: u64 = 60 * 1024 * 1024;
+pub const TAILLE_MAX_SOURCE: u64 = 60 * 1024 * 1024;
 const COTE_MAX_SOURCE: u32 = 16_384;
 const MEMOIRE_MAX_SOURCE: u64 = 512 * 1024 * 1024;
 const QUALITES: [u8; 3] = [84, 68, 48];
@@ -42,38 +42,49 @@ pub fn preparer(source: Source) -> Result<Photo, String> {
         Source::Pixels(pixels) => {
             let [largeur, hauteur] = pixels.resolution().map(|cote| cote as u32);
             let octets = pixels.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
-            DynamicImage::ImageRgba8(RgbaImage::from_raw(largeur, hauteur, octets).ok_or("L'image copiée est illisible.")?)
+            DynamicImage::ImageRgba8(RgbaImage::from_raw(largeur, hauteur, octets).ok_or("The copied image can't be read.")?)
         }
     };
     if image.width() == 0 || image.height() == 0 {
-        return Err("Cette image est vide.".into());
+        return Err("This image is empty.".into());
     }
     let mut cote = COTE_MAX;
     while cote >= 400 {
         let reduite = aplatir(if image.width().max(image.height()) > cote { image.resize(cote, cote, FilterType::CatmullRom) } else { image.clone() });
         for qualite in QUALITES {
             let mut jpeg = Vec::new();
-            JpegEncoder::new_with_quality(&mut jpeg, qualite).encode_image(&reduite).map_err(|_| "Impossible de préparer cette image.")?;
+            JpegEncoder::new_with_quality(&mut jpeg, qualite).encode_image(&reduite).map_err(|_| "Can't prepare this image.")?;
             if jpeg.len() <= TAILLE_MAX {
                 return Ok(Photo { jpeg, pixels: en_pixels(&reduite) });
             }
         }
         cote = cote * 2 / 3;
     }
-    Err("Cette image est trop lourde.".into())
+    Err("This image is too heavy.".into())
 }
 
+const ILLISIBLE: &str = "Can't read this image. aparte takes JPEG, PNG, WebP and GIF files.";
+
 fn lire(chemin: &Path) -> Result<DynamicImage, String> {
-    const ILLISIBLE: &str = "Image illisible. aparte accepte les fichiers JPEG, PNG, WebP et GIF.";
-    let fichier = File::open(chemin).map_err(|_| "Impossible d'ouvrir ce fichier.")?;
-    let infos = fichier.metadata().map_err(|_| "Impossible d'ouvrir ce fichier.")?;
+    let fichier = File::open(chemin).map_err(|_| "Can't open this file.")?;
+    let infos = fichier.metadata().map_err(|_| "Can't open this file.")?;
     if !infos.is_file() {
         return Err(ILLISIBLE.into());
     }
     if infos.len() > TAILLE_MAX_SOURCE {
-        return Err("Ce fichier dépasse 60 Mo.".into());
+        return Err("This file is over 60 MB.".into());
     }
-    let lecteur = ImageReader::new(BufReader::new(fichier)).with_guessed_format().map_err(|_| ILLISIBLE)?;
+    decoder(BufReader::new(fichier))
+}
+
+/// Une image du coffre-fort, à la taille de l'écran. Elle reste en mémoire.
+pub fn apercu(octets: &[u8]) -> Result<ColorImage, String> {
+    let image = decoder(Cursor::new(octets))?;
+    Ok(en_pixels(&aplatir(if image.width().max(image.height()) > COTE_MAX { image.resize(COTE_MAX, COTE_MAX, FilterType::CatmullRom) } else { image })))
+}
+
+fn decoder(source: impl BufRead + Seek) -> Result<DynamicImage, String> {
+    let lecteur = ImageReader::new(source).with_guessed_format().map_err(|_| ILLISIBLE)?;
     // Le format vient du contenu : un fichier renommé ne choisit pas son décodeur.
     if !matches!(lecteur.format(), Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif)) {
         return Err(ILLISIBLE.into());
@@ -81,7 +92,7 @@ fn lire(chemin: &Path) -> Result<DynamicImage, String> {
     let mut decodeur = lecteur.into_decoder().map_err(|_| ILLISIBLE)?;
     let (largeur, hauteur) = decodeur.dimensions();
     if largeur.max(hauteur) > COTE_MAX_SOURCE || decodeur.total_bytes() > MEMOIRE_MAX_SOURCE {
-        return Err("Cette image est trop grande.".into());
+        return Err("This image is too large.".into());
     }
     // Un téléphone range souvent la photo couchée et note le sens à côté : sans ça, elle partirait de travers.
     let sens = decodeur.orientation().map_err(|_| ILLISIBLE)?;

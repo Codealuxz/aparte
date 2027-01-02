@@ -28,14 +28,14 @@ impl Adresse {
         // L'adresse s'affiche par groupes de quatre : on accepte qu'elle revienne avec ses espaces.
         let texte: String = texte.split_whitespace().collect();
         if texte.is_empty() {
-            return Err("Colle d'abord l'adresse reçue.");
+            return Err("Paste the address they gave you first.");
         }
-        let lue = CheckedHrpstring::new::<Bech32m>(&texte).map_err(|_| "Cette adresse est incomplète ou contient une faute.")?;
+        let lue = CheckedHrpstring::new::<Bech32m>(&texte).map_err(|_| "This address is incomplete or has a typo.")?;
         if lue.hrp() != PREFIXE {
-            return Err("Ce n'est pas une adresse aparte : elle commence par aparte1.");
+            return Err("That's not an aparte address, those start with aparte1.");
         }
         let octets: Vec<u8> = lue.byte_iter().collect();
-        octets.try_into().map(Self).map_err(|_| "Cette adresse est incomplète ou contient une faute.")
+        octets.try_into().map(Self).map_err(|_| "This address is incomplete or has a typo.")
     }
 
     /// Le préfixe, puis des groupes de quatre, comme on les lit à voix haute.

@@ -1,5 +1,11 @@
+pub mod annonce;
+pub mod barre;
+pub mod billet;
+pub mod coffre_fort;
 pub mod conversation;
 pub mod entree;
+pub mod explorateur;
+pub mod fil;
 pub mod images;
 pub mod matrice;
 pub mod panneaux;
@@ -8,13 +14,23 @@ pub mod theme;
 
 use std::path::PathBuf;
 
-use eframe::egui;
+use eframe::egui::{self, Vec2, ViewportCommand};
 
 use conversation::{Conversation, Sortie};
 use entree::{Creation, Deverrouillage};
 use matrice::Matrice;
 
 use crate::coffre::Coffre;
+
+/// Sur un petit écran ou à forte échelle, le bas de la fenêtre passerait sous la barre des tâches, et la saisie avec.
+pub fn tenir_a_l_ecran(ctx: &egui::Context, voulue: Vec2) {
+    let Some(zone) = annonce::zone_utile(ctx) else { return };
+    let taille = voulue.min(zone.size());
+    if taille != voulue {
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(taille));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(zone.min + (zone.size() - taille) / 2.0));
+    }
+}
 
 pub enum Ecran {
     /// Problème qui empêche de démarrer : titre, explication.
@@ -85,6 +101,7 @@ impl eframe::App for Appli {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         ui.painter().rect_filled(ui.max_rect(), 0.0, theme::NOIR);
+        barre::montrer(ui.ctx());
         let suivant = match &mut self.ecran {
             Ecran::Blocage(titre, explication, matrice) => {
                 entree::bloquer(ui, matrice, titre, explication);
@@ -108,6 +125,7 @@ impl eframe::App for Appli {
     }
 
     fn on_exit(&mut self) {
+        crate::fichiers::arreter();
         presse::vider();
     }
 

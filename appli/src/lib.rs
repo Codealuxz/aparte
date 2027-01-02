@@ -1,9 +1,12 @@
 pub mod adresse;
 pub mod coffre;
 pub mod emplacement;
+pub mod fichiers;
+pub mod mentions;
 pub mod photo;
 pub mod pseudo;
 pub mod reseau;
 pub mod salon;
 pub mod session;
+pub mod son;
 pub mod ui;

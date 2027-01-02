@@ -219,13 +219,17 @@ pub fn peindre_octet(peintre: &Painter, centre: Pos2, taille: f32, octet: u8, co
     }
 }
 
+const ATTENTE: &[u8] = b"\x5a\xc3\x96\x3c\xe1\x78\x2d\xb4\x6b\x1e\xd2";
+
 /// Peint le message en partie déchiffré : `part` va de 0 (les vrais octets reçus) à 1 (en clair).
 /// La mise en page est celle du texte final, donc rien ne bouge pendant le passage.
 pub fn peindre_message(peintre: &Painter, origine: Pos2, galley: &Arc<Galley>, chiffre: &[u8], part: f32, clair: Color32, voile: Color32) {
-    if part >= 1.0 || chiffre.is_empty() {
+    if part >= 1.0 {
         peintre.galley(origine, galley.clone(), clair);
         return;
     }
+    // Pas encore parti, un message n'a pas d'octets chiffrés, mais doit disparaître de l'écran comme les autres.
+    let chiffre = if chiffre.is_empty() { ATTENTE } else { chiffre };
     const PAS: f32 = 8.0;
     let total: usize = galley.rows.iter().map(|ligne| ligne.row.glyphs.len()).sum();
     let lisibles = (part.max(0.0) * total as f32) as usize;
@@ -250,4 +254,37 @@ pub fn peindre_message(peintre: &Painter, origine: Pos2, galley: &Arc<Galley>, c
         octets += places;
         rang += glyphes.len();
     }
+}
+
+/// Un message couvert par des octets, lisible seulement autour de la souris. Toute la zone est couverte, quelle que soit
+/// la longueur du texte : on ne devine pas un « oui » à sa taille.
+pub fn peindre_couvert(peintre: &Painter, zone: Rect, galley: &Galley, chiffre: &[u8], loupe: Option<(Pos2, f32)>, clair: Color32, voile: Color32) {
+    const PAS: f32 = 8.0;
+    const INTERLIGNE: f32 = 19.0;
+    let lueur = |place: Pos2| {
+        let Some((centre, rayon)) = loupe.filter(|(_, rayon)| *rayon > 0.0) else { return 0.0 };
+        let t = ((rayon - place.distance(centre)) / (rayon * 0.45)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let chiffre = if chiffre.is_empty() { ATTENTE } else { chiffre };
+    let (colonnes, rangees) = ((zone.width() / PAS) as usize, (zone.height() / INTERLIGNE).round() as usize);
+    for rang in 0..colonnes * rangees {
+        let centre = zone.min + vec2(((rang % colonnes) as f32 + 0.5) * PAS, ((rang / colonnes) as f32 + 0.5) * INTERLIGNE);
+        let eclaire = lueur(centre);
+        if eclaire < 1.0 {
+            peindre_octet(peintre, centre, 15.0, chiffre[rang % chiffre.len()], voile.gamma_multiply((1.0 - eclaire).powi(2)));
+        }
+    }
+    if loupe.is_none_or(|(_, rayon)| rayon <= 0.0) {
+        return;
+    }
+    // Chaque coin de lettre prend la lumière de sa distance à la souris.
+    let mut eclaire = galley.clone();
+    for ligne in &mut eclaire.rows {
+        let origine = zone.min + ligne.pos.to_vec2();
+        for sommet in &mut Arc::make_mut(&mut ligne.row).visuals.mesh.vertices {
+            sommet.color = clair.gamma_multiply(lueur(origine + sommet.pos.to_vec2()));
+        }
+    }
+    peintre.galley(zone.min, Arc::new(eclaire), clair);
 }

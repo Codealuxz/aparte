@@ -1,93 +1,43 @@
-//! L'écran de discussion : les présents, les messages, la saisie.
+//! L'écran de discussion : les groupes, les présents, les messages, la saisie.
 
-use std::sync::Arc;
+use std::ops::Range;
 use std::time::{Duration, Instant, SystemTime};
 
+use eframe::egui::text::{CCursor, CCursorRange};
+use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    self, Align, Align2, ColorImage, CursorIcon, Event, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, Rect, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, Ui, UiBuilder, UserAttentionType, Vec2, ViewportCommand, WidgetInfo, Role, pos2, vec2,
+    self, Align, Align2, CursorIcon, Event, Frame, Key, KeyboardShortcut, Margin, Modifiers, Order, Panel, Rect, RichText, ScrollArea, Sense, TextEdit,
+    Ui, UiBuilder, WidgetInfo, Role, pos2, vec2,
 };
-use zeroize::{Zeroize, Zeroizing};
 
-use super::images::{Images, Vue};
-use super::matrice::{TAILLE_NOM, brasser, peindre_attente, peindre_empreinte, peindre_message, peindre_nom, peindre_octet};
-use super::panneaux::{Panneau, Suite};
-use super::presse::copier_un_moment;
+use super::annonce::{Annonces, Origine, Quoi, a_le_clavier};
+use super::barre::{self, deplacer_fenetre};
+use super::coffre_fort::CoffreFort;
+use super::billet::{BORD, Marge, peindre_extrait};
+use super::fil::{Fil, Present, connecter};
+use super::images::Images;
+use super::matrice::{TAILLE_NOM, peindre_empreinte, peindre_nom};
+use super::panneaux::{Panneau, Situation, Suite};
 use super::theme::*;
 use crate::adresse::Adresse;
-use crate::coffre::{Coffre, hasard};
-use crate::photo::{Photo, Source};
-use crate::pseudo::meme_nom;
-use crate::reseau::{Acces, Evenement, IdMembre, Lien, Ordre, Reseau};
+use crate::coffre::{Coffre, Contenu};
+use crate::mentions;
+use crate::photo::Source;
+use crate::pseudo::TOUS;
+use crate::reseau::{Lien, Ordre, Reseau};
 use crate::session::TEXTE_MAX;
 
-const BILLETS_MAX: usize = 500;
-const LETTRES_MAX: usize = 300_000;
-/// Les alertes partent du fil en dernier, sauf si quelqu'un en provoque sans fin.
-const ALERTES_MAX: usize = 50;
-/// Une grande image prend une dizaine de mégaoctets une fois ouverte.
-const IMAGES_MAX: usize = 16;
 /// Une rafale de changements de pseudo ne doit ni user la clé USB, ni figer la fenêtre à chaque écriture.
 const DELAI_ECRITURE: Duration = Duration::from_secs(30);
-/// Le billet qui dit chez qui la conversation est effacée.
-const NUMERO_BRULAGE: u64 = u64::MAX;
 const LARGEUR_COTE: f32 = 224.0;
 const LARGEUR_DEUX_COLONNES: f32 = 760.0;
 const HAUTEUR_BARRE: f32 = 52.0;
-const BORD: f32 = 20.0;
+const HAUTEUR_BANDEAU: f32 = 42.0;
 const VEILLE: Duration = Duration::from_secs(10 * 60);
 const CONTROLE_VEILLE: Duration = Duration::from_secs(5);
-const GROUPE: Duration = Duration::from_secs(120);
-const LECTEURS_MAX: usize = 256;
 
 fn champ_message() -> egui::Id {
     egui::Id::unique("saisie-message")
-}
-
-fn signaler(ctx: &egui::Context) {
-    if ctx.input(|i| !i.focused || i.viewport().visible() == Some(false)) {
-        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
-    }
-}
-
-pub struct Present {
-    pub id: IdMembre,
-    pub cle: [u8; 32],
-    pub pseudo: String,
-    pub usurpe: bool,
-}
-
-#[derive(Clone, PartialEq)]
-enum Auteur {
-    Moi,
-    Membre { cle: [u8; 32], pseudo: String, usurpe: bool },
-    Systeme { alerte: bool },
-}
-
-impl Auteur {
-    /// Le pseudo peut avoir changé depuis : seule la clé compte.
-    fn meme_personne(&self, autre: &Self) -> bool {
-        match (self, autre) {
-            (Self::Membre { cle, .. }, Self::Membre { cle: autre, .. }) => cle == autre,
-            _ => self == autre,
-        }
-    }
-}
-
-struct Billet {
-    numero: u64,
-    auteur: Auteur,
-    texte: Zeroizing<String>,
-    chiffre: Vec<u8>,
-    heure: String,
-    arrive: Instant,
-    destinataires: Option<Vec<IdMembre>>,
-    recus: Vec<IdMembre>,
-    /// Créé comme image : une image ne peut pas prendre la place d'un message déjà lu en reprenant son numéro.
-    est_image: bool,
-    image: Option<Vue>,
-    /// Part de l'image déjà passée, tant que le transfert dure.
-    transfert: Option<f32>,
 }
 
 pub enum Sortie {
@@ -97,21 +47,15 @@ pub enum Sortie {
 
 pub struct Conversation {
     pub coffre: Coffre,
-    pub presents: Vec<Present>,
-    reseau: Reseau,
-    lien: Lien,
-    lien_depuis: Instant,
-    billets: Vec<Billet>,
-    saisie: String,
+    /// Dans le même ordre que les groupes du coffre.
+    fils: Vec<Fil>,
+    actif: usize,
     panneau: Option<Panneau>,
     derniere_action: Activite,
-    a_enregistrer: Option<Instant>,
-    /// Tous ceux qui ont pu lire depuis le dernier brûlage, même repartis.
-    lecteurs: Vec<([u8; 32], String)>,
-    /// Ceux qui n'ont pas encore confirmé avoir tout effacé.
-    a_bruler: Vec<([u8; 32], String)>,
-    /// Trop d'inconnus sont passés, et l'utilisateur le sait.
-    foule_signalee: bool,
+    annonces: Annonces,
+    /// Le rang surligné dans la liste des « @ », et le « @ » dont la liste a été fermée.
+    choix_ping: usize,
+    ping_ferme: Option<usize>,
 }
 
 /// `Instant` s'arrête quand le Mac ou Linux dort, et l'heure du système peut être reculée : on garde la plus longue des deux.
@@ -129,27 +73,28 @@ impl Activite {
 
 impl Conversation {
     pub fn new(ctx: &egui::Context, coffre: Coffre) -> Self {
-        let reseau = connecter(ctx, &coffre);
-        Self::avec_reseau(ctx, coffre, reseau)
+        let reseaux = coffre.contenu.groupes.iter().map(|groupe| connecter(ctx, &coffre.contenu, groupe)).collect();
+        Self::avec_reseaux(ctx, coffre, reseaux)
     }
 
-    pub fn avec_reseau(ctx: &egui::Context, coffre: Coffre, reseau: Reseau) -> Self {
+    pub fn avec_reseaux(ctx: &egui::Context, coffre: Coffre, reseaux: Vec<Reseau>) -> Self {
         reduire_animations(ctx, coffre.contenu.animations_reduites);
+        assert_eq!(coffre.contenu.groupes.len(), reseaux.len(), "un lien par groupe");
         Self {
             coffre,
-            presents: Vec::new(),
-            reseau,
-            lien: Lien::Connexion,
-            lien_depuis: Instant::now(),
-            billets: Vec::new(),
-            saisie: String::new(),
+            fils: reseaux.into_iter().map(Fil::new).collect(),
+            actif: 0,
             panneau: None,
             derniere_action: Activite::maintenant(),
-            a_enregistrer: None,
-            lecteurs: Vec::new(),
-            a_bruler: Vec::new(),
-            foule_signalee: false,
+            annonces: Annonces::default(),
+            choix_ping: 0,
+            ping_ferme: None,
         }
+    }
+
+    /// Le groupe à l'écran.
+    pub fn fil(&self) -> &Fil {
+        &self.fils[self.actif]
     }
 
     pub fn montrer(&mut self, ui: &mut Ui) -> Sortie {
@@ -162,364 +107,215 @@ impl Conversation {
 
         let large = ui.max_rect().width() >= LARGEUR_DEUX_COLONNES;
         let sans_trait = |panneau: Panel| panneau.resizable(false).show_separator_line(false).frame(Frame::NONE);
-        let verrouiller = sans_trait(Panel::top("barre").exact_size(HAUTEUR_BARRE + RETRAIT_HAUT)).show(ui, |ui| self.barre(ui, large)).inner;
+        let verrouiller = sans_trait(Panel::top("barre").exact_size(HAUTEUR_BARRE + barre::HAUTEUR)).show(ui, |ui| self.barre(ui, large)).inner;
         if large {
             sans_trait(Panel::left("presents").exact_size(LARGEUR_COTE)).show(ui, |ui| self.cote(ui));
+        } else {
+            sans_trait(Panel::top("bandeau").exact_size(HAUTEUR_BANDEAU)).show(ui, |ui| self.bandeau(ui));
         }
         sans_trait(Panel::bottom("saisie")).show(ui, |ui| self.composer(ui));
-        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| self.fil(ui));
+        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+            let attentif = self.attentif(ui);
+            if let Some(panneau) = self.fils[self.actif].montrer(ui, &self.coffre, self.actif, attentif) {
+                self.panneau = Some(panneau);
+            }
+        });
         self.deposer_image(ui);
         self.ouvrir_panneau(ui);
+        if let Some(secret) = self.annonces.montrer(ui.ctx())
+            && let Some(rang) = self.coffre.contenu.groupes.iter().position(|g| g.secret == secret)
+        {
+            self.changer_groupe(ui.ctx(), rang);
+        }
         if verrouiller { Sortie::Verrouiller(None) } else { Sortie::Rester }
     }
 
     /// Tourne aussi quand la fenêtre est cachée : sans ça, le chat resterait ouvert derrière les autres fenêtres.
     pub fn veiller(&mut self, ctx: &egui::Context) -> Sortie {
         self.ecouter(ctx);
-        if self.a_enregistrer.is_some_and(|depuis| depuis.elapsed() >= DELAI_ECRITURE) {
-            self.enregistrer();
+        self.annonces.veiller(ctx);
+        for fil in &mut self.fils {
+            if fil.a_enregistrer.is_some_and(|depuis| depuis.elapsed() >= DELAI_ECRITURE) {
+                fil.enregistrer(&self.coffre);
+            }
         }
         let inactif = self.derniere_action.depuis();
         if inactif >= VEILLE {
-            return Sortie::Verrouiller(Some("Verrouillé après 10 minutes sans activité.".into()));
+            return Sortie::Verrouiller(Some("Locked after 10 minutes of inactivity.".into()));
         }
         ctx.request_repaint_after(CONTROLE_VEILLE.min(VEILLE - inactif));
         Sortie::Rester
     }
 
     fn ecouter(&mut self, ctx: &egui::Context) {
-        let evenements: Vec<_> = self.reseau.evenements.try_iter().collect();
-        for evenement in evenements {
-            match evenement {
-                Evenement::Lien(lien) => {
-                    if matches!(lien, Lien::Coupe { .. }) {
-                        self.interrompre(None);
-                    }
-                    self.lien = lien;
-                    self.lien_depuis = Instant::now();
+        let plusieurs = self.fils.len() > 1;
+        for (rang, fil) in self.fils.iter_mut().enumerate() {
+            let (nouvelles, vide) = fil.ecouter(&mut self.coffre);
+            if vide {
+                if rang == self.actif && matches!(self.panneau, Some(Panneau::Agrandie(_))) {
+                    self.panneau = None;
                 }
-                Evenement::Arrivee { id, cle, pseudo } => self.accueillir(id, cle, pseudo),
-                Evenement::Depart { id } => {
-                    if let Some(parti) = self.retirer(id) {
-                        self.noter(format!("{} a quitté le salon", parti.pseudo));
-                    }
+                liberer_images(ctx);
+            }
+            for nouvelle in nouvelles {
+                if rang != self.actif {
+                    fil.non_lus += 1;
+                    fil.pings += usize::from(nouvelle.quoi == Quoi::Ping);
                 }
-                Evenement::Rompu { id } => {
-                    if let Some(parti) = self.retirer(id) {
-                        self.alerter(format!("{} est coupé de toi : une trame illisible est arrivée à son nom. Il doit se reconnecter", parti.pseudo));
-                    }
-                }
-                Evenement::TropBavard { id } => {
-                    if let Some(present) = self.presents.iter().find(|p| p.id == id) {
-                        self.alerter(format!("{} envoie trop vite, une partie de ses messages est ignorée", present.pseudo));
-                    }
-                }
-                Evenement::Message { de, id, texte, chiffre } => {
-                    let Some(auteur) = self.auteur(de) else { continue };
-                    self.ajouter(Billet { numero: id, chiffre, ..Billet::new(auteur, texte.chars().take(TEXTE_MAX).collect()) });
-                    signaler(ctx);
-                }
-                Evenement::Parti { id, chiffre, destinataires } => {
-                    if let Some(billet) = self.billet(&Auteur::Moi, id) {
-                        billet.chiffre = chiffre;
-                        billet.destinataires = Some(destinataires);
-                    }
-                }
-                Evenement::Recu { de, id } => {
-                    if let Some(billet) = self.billet(&Auteur::Moi, id)
-                        && billet.destinataires.as_ref().is_some_and(|d| d.contains(&de))
-                        && !billet.recus.contains(&de)
-                    {
-                        billet.recus.push(de);
-                    }
-                }
-                Evenement::Transfert { de, id, part } => {
-                    let Some(auteur) = de.map_or(Some(Auteur::Moi), |de| self.auteur(de)) else { continue };
-                    let transfert = (part < 1.0).then_some(part);
-                    match self.billet_image(&auteur, id) {
-                        Some(billet) => billet.transfert = transfert,
-                        None if de.is_some() => self.ajouter(Billet { numero: id, est_image: true, transfert, ..Billet::new(auteur, "Image".into()) }),
-                        None => {}
-                    }
-                }
-                Evenement::Image { de, id, pixels, chiffre } => {
-                    let Some(auteur) = self.auteur(de) else { continue };
-                    self.recevoir_image(auteur, id, pixels, chiffre);
-                    signaler(ctx);
-                }
-                Evenement::Efface { par } => {
-                    let qui = self.presents.iter().find(|p| p.id == par).map_or_else(|| "Un membre".to_owned(), |p| p.pseudo.clone());
-                    self.vider(ctx);
-                    self.noter(format!("{qui} a brûlé la conversation"));
-                }
-                Evenement::EffaceChez { cle } => {
-                    self.a_bruler.retain(|(sienne, _)| *sienne != cle);
-                    self.ecrire_brulage();
-                }
+                let groupe = &self.coffre.contenu.groupes[rang];
+                let origine = Origine { secret: groupe.secret, nom: plusieurs.then(|| groupe.nom.clone()) };
+                self.annonces.recevoir(ctx, &self.coffre.contenu, nouvelle, origine);
+            }
+            if vide {
+                self.annonces.oublier_si(self.coffre.contenu.groupes[rang].secret, |cle, numero| !fil.contient(cle, numero));
             }
         }
     }
 
-    fn auteur(&self, id: IdMembre) -> Option<Auteur> {
-        self.presents.iter().find(|p| p.id == id).map(|p| Auteur::Membre { cle: p.cle, pseudo: p.pseudo.clone(), usurpe: p.usurpe })
-    }
-
-    fn billet(&mut self, auteur: &Auteur, numero: u64) -> Option<&mut Billet> {
-        self.billets.iter_mut().rev().find(|b| b.numero == numero && b.auteur.meme_personne(auteur))
-    }
-
-    fn billet_image(&mut self, auteur: &Auteur, numero: u64) -> Option<&mut Billet> {
-        self.billets.iter_mut().rev().find(|b| b.est_image && b.numero == numero && b.auteur.meme_personne(auteur))
-    }
-
-    fn retirer(&mut self, id: IdMembre) -> Option<Present> {
-        let place = self.presents.iter().position(|p| p.id == id)?;
-        let parti = self.presents.remove(place);
-        self.interrompre(Some(parti.cle));
-        Some(parti)
-    }
-
-    /// Les images en route ne finiront pas : celles de ce membre, ou toutes si le lien est coupé.
-    fn interrompre(&mut self, de: Option<[u8; 32]>) {
-        for billet in self.billets.iter_mut().filter(|b| b.transfert.is_some()) {
-            match &billet.auteur {
-                Auteur::Membre { cle, .. } if de.is_none_or(|de| de == *cle) => {
-                    billet.texte = Zeroizing::new("Image interrompue".into());
-                    billet.transfert = None;
-                }
-                Auteur::Moi if de.is_none() => billet.transfert = None,
-                _ => {}
-            }
-        }
-    }
-
-    fn recevoir_image(&mut self, auteur: Auteur, numero: u64, pixels: Option<Arc<ColorImage>>, chiffre: Vec<u8>) {
-        let vue = pixels.map(Vue::new);
-        let texte = if vue.is_some() { "Image" } else { "Image illisible, refusée" };
-        let neuf = Billet { numero, chiffre, est_image: true, image: vue, ..Billet::new(auteur, texte.into()) };
-        match self.billet_image(&neuf.auteur, numero).filter(|b| b.transfert.is_some()) {
-            Some(billet) => *billet = Billet { heure: std::mem::take(&mut billet.heure), ..neuf },
-            None => self.ajouter(neuf),
-        }
-        self.limiter_images();
-    }
-
-    fn limiter_images(&mut self) {
-        let trop = self.billets.iter().filter(|b| b.image.is_some()).count().saturating_sub(IMAGES_MAX);
-        for billet in self.billets.iter_mut().filter(|b| b.image.is_some()).take(trop) {
-            billet.image = None;
-            billet.texte = Zeroizing::new(format!("Image retirée, seules les {IMAGES_MAX} dernières restent ouvertes"));
-        }
-    }
-
-    /// Efface les messages. Les alertes restent : sinon, un imposteur effacerait la sienne en brûlant tout. La liste de ceux
-    /// qui n'ont pas confirmé ton brûlage reste aussi.
-    fn vider(&mut self, ctx: &egui::Context) {
-        let en_attente = !self.a_bruler.is_empty();
-        self.billets.retain(|b| b.est_alerte() || en_attente && b.numero == NUMERO_BRULAGE && b.auteur == Auteur::Systeme { alerte: false });
-        self.lecteurs = self.presents.iter().map(|p| (p.cle, p.pseudo.clone())).collect();
-        if matches!(self.panneau, Some(Panneau::Agrandie(_))) {
-            self.panneau = None;
-        }
-        oublier_historique(ctx, champ_message());
-        liberer_images(ctx);
-    }
-
-    fn bruler(&mut self, ctx: &egui::Context) {
-        let mut chez = std::mem::take(&mut self.lecteurs);
-        for (cle, pseudo) in std::mem::take(&mut self.a_bruler) {
-            if !chez.iter().any(|(sienne, _)| *sienne == cle) {
-                chez.push((cle, pseudo));
-            }
-        }
-        self.reseau.ordonner(Ordre::Effacer { chez: chez.iter().map(|(cle, _)| *cle).collect() });
-        self.billets.clear();
-        self.vider(ctx);
-        if chez.is_empty() {
-            return self.noter("Tu as brûlé la conversation".into());
-        }
-        self.ajouter(Billet { numero: NUMERO_BRULAGE, ..Billet::new(Auteur::Systeme { alerte: false }, String::new()) });
-        self.a_bruler = chez;
-        self.ecrire_brulage();
-    }
-
-    /// Dire « c'est brûlé » ne suffit pas : un membre coupé du relais garde tout à l'écran jusqu'à son retour.
-    fn ecrire_brulage(&mut self) {
-        let texte = if self.a_bruler.is_empty() {
-            "Tu as brûlé la conversation, chez tout le monde".to_owned()
-        } else {
-            let noms: Vec<_> = self.a_bruler.iter().map(|(_, pseudo)| pseudo.as_str()).collect();
-            format!("Tu as brûlé la conversation. Pas encore confirmé chez {}", noms.join(", "))
-        };
-        if let Some(billet) = self.billet(&Auteur::Systeme { alerte: false }, NUMERO_BRULAGE) {
-            billet.texte = Zeroizing::new(texte);
-        }
-    }
-
-    fn accueillir(&mut self, id: IdMembre, cle: [u8; 32], pseudo: String) {
-        let connu = self.presents.iter().position(|p| p.id == id && p.cle == cle);
-        if connu.is_some_and(|place| self.presents[place].pseudo == pseudo) {
+    fn changer_groupe(&mut self, ctx: &egui::Context, rang: usize) {
+        if rang == self.actif {
             return;
         }
-        let usurpe = self.suspect(&cle, &pseudo);
-        self.lecteurs.retain(|(sienne, _)| *sienne != cle);
-        let contenu = &self.coffre.contenu;
-        let complet = self.lecteurs.len() >= LECTEURS_MAX;
-        if cle != contenu.cle_publique && (!complet || contenu.verifie(&cle)) {
-            self.lecteurs.push((cle, pseudo.clone()));
-        }
-        if (complet || contenu.carnet_plein(&cle)) && !std::mem::replace(&mut self.foule_signalee, true) {
-            self.alerter("Trop d'inconnus sont passés dans ce salon, aparte ne peut plus tous les retenir. Vérifie les adresses, ou change de salon dans les réglages".into());
-        }
-        if let Some(place) = connu {
-            let present = &mut self.presents[place];
-            let ancien = std::mem::replace(&mut present.pseudo, pseudo.clone());
-            present.usurpe = usurpe;
-            if usurpe {
-                return self.alerter(format!("{ancien} prend le nom {pseudo}, que tu connais avec une autre adresse. Vérifie-la avant de lui parler"));
-            }
-            self.noter(format!("{ancien} s'appelle maintenant {pseudo}"));
-            return self.retenir(cle, &pseudo);
-        }
-        if cle == self.coffre.contenu.cle_publique {
-            self.alerter("Ta propre adresse vient de se connecter au salon : une copie de ta clé circule, ou le relais te renvoie tes messages".into());
-        }
-        // Après une coupure, l'ancienne connexion traîne un instant : la nouvelle la remplace.
-        self.presents.retain(|p| p.id != id && p.cle != cle);
-        if usurpe {
-            self.alerter(format!("{pseudo} a rejoint le salon sous un nom que tu connais, avec une autre adresse. Vérifie-la avant de lui parler"));
-        } else {
-            if self.coffre.contenu.inviteur == Some(Adresse::de_cle(&cle)) {
-                self.coffre.contenu.inviteur = None;
-                self.coffre.contenu.retenir(cle, &pseudo, Some(true));
-                self.enregistrer();
-            } else {
-                self.retenir(cle, &pseudo);
-            }
-            let preuve = if self.coffre.contenu.verifie(&cle) { ", adresse vérifiée" } else { "" };
-            self.noter(format!("{pseudo} a rejoint le salon{preuve}"));
-        }
-        self.presents.push(Present { id, cle, pseudo, usurpe });
+        self.actif = rang;
+        // Une image prête à partir ou un brûlage à confirmer concernaient l'autre groupe.
+        self.panneau = None;
+        (self.choix_ping, self.ping_ferme) = (0, None);
+        (self.fils[rang].non_lus, self.fils[rang].pings) = (0, 0);
+        // L'historique d'annulation d'un groupe ne doit pas resservir dans un autre.
+        ctx.data_mut(|memoire| memoire.remove::<TextEditState>(champ_message()));
+        ctx.request_repaint();
     }
 
-    fn suspect(&self, cle: &[u8; 32], pseudo: &str) -> bool {
-        let contenu = &self.coffre.contenu;
-        let deja_vu = contenu.connus.iter().any(|c| c.cle == *cle && meme_nom(&c.pseudo, pseudo));
-        // Un présent peut manquer au carnet quand celui-ci est plein.
-        contenu.usurpe(cle, pseudo) || *cle != contenu.cle_publique && !deja_vu && self.presents.iter().any(|p| !p.usurpe && p.cle != *cle && meme_nom(&p.pseudo, pseudo))
+    fn attentif(&self, ui: &Ui) -> bool {
+        a_le_clavier(ui.ctx()) || !self.coffre.contenu.brouiller_en_arriere_plan
     }
 
-    fn retenir(&mut self, cle: [u8; 32], pseudo: &str) {
-        if self.coffre.contenu.retenir(cle, pseudo, None) {
-            self.a_enregistrer.get_or_insert_with(Instant::now);
-        }
-    }
-
-    fn enregistrer(&mut self) {
-        self.a_enregistrer = None;
-        if let Err(erreur) = self.coffre.enregistrer() {
-            self.alerter(erreur.to_string());
-        }
-    }
-
-    fn ajouter(&mut self, billet: Billet) {
-        self.billets.push(billet);
-        let mut lettres: usize = self.billets.iter().map(|b| b.texte.len()).sum();
-        while self.billets.len() > BILLETS_MAX || lettres > LETTRES_MAX {
-            let trop_d_alertes = self.billets.iter().filter(|b| b.est_alerte()).count() > ALERTES_MAX;
-            let place = self.billets.iter().position(|b| b.est_alerte() == trop_d_alertes).unwrap_or(0);
-            lettres -= self.billets.remove(place).texte.len();
-        }
-    }
-
-    fn noter(&mut self, texte: String) {
-        self.ajouter(Billet::new(Auteur::Systeme { alerte: false }, texte));
-    }
-
-    fn alerter(&mut self, texte: String) {
-        self.ajouter(Billet::new(Auteur::Systeme { alerte: true }, texte));
-    }
-
-    /// La barre du haut : le nom, l'état du relais, les actions.
+    /// La barre du haut : le nom, le groupe ouvert, les actions.
     fn barre(&mut self, ui: &mut Ui, large: bool) -> bool {
         const PAS: f32 = 2.5;
         deplacer_fenetre(ui, ui.max_rect());
-        let rect = ui.max_rect().with_min_y(ui.max_rect().top() + RETRAIT_HAUT);
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, TRAIT));
+        let rect = ui.max_rect().with_min_y(ui.max_rect().top() + barre::HAUTEUR);
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, trait_net(ui.ctx(), TRAIT));
         let haut = rect.center().y - TAILLE_NOM.1 * PAS / 2.0 - 1.0;
         peindre_nom(ui.painter(), pos2(rect.left() + BORD, haut), PAS);
 
         let boutons = [
-            ("Inviter", icone::inviter(), Genre::Discret),
-            ("Réglages", icone::reglages(), Genre::Discret),
-            ("Brûler", icone::bruler(), Genre::Danger),
-            ("Verrouiller", icone::cadenas(), Genre::Discret),
+            ("Invite", icone::inviter(), Genre::Discret),
+            ("Vault", icone::coffre_fort(), Genre::Discret),
+            ("Settings", icone::reglages(), Genre::Discret),
+            ("Burn", icone::bruler(), Genre::Danger),
+            ("Lock", icone::cadenas(), Genre::Discret),
         ];
         let mut verrouiller = false;
         let zone = rect.shrink2(vec2(if large { 10.0 } else { 8.0 }, 0.0));
-        ui.scope_builder(UiBuilder::new().max_rect(zone).layout(egui::Layout::right_to_left(Align::Center)), |ui| {
+        let libre = ui.scope_builder(UiBuilder::new().max_rect(zone).layout(egui::Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (libelle, source, genre) in boutons.into_iter().rev() {
                 let bouton = Bouton::new(libelle, genre);
                 let bouton = if large { bouton } else { bouton.icone_seule(source) };
                 if bouton.montrer(ui).clicked() {
                     match libelle {
-                        "Inviter" => self.panneau = Some(Panneau::inviter(&self.coffre)),
-                        "Réglages" => self.panneau = Some(Panneau::reglages(&self.coffre)),
-                        "Brûler" => self.panneau = Some(Panneau::Bruler),
+                        "Invite" => self.panneau = Some(Panneau::inviter(&self.coffre, self.actif)),
+                        "Vault" => self.panneau = Some(Panneau::CoffreFort(Box::new(CoffreFort::new(ui.ctx(), &self.coffre)))),
+                        "Settings" => self.panneau = Some(Panneau::reglages(&self.coffre)),
+                        "Burn" => self.panneau = Some(Panneau::Bruler),
                         _ => verrouiller = true,
                     }
                 }
             }
+            ui.cursor().right()
         });
+        if large {
+            let nom = &self.coffre.contenu.groupes[self.actif].nom;
+            let gauche = rect.left() + LARGEUR_COTE + BORD;
+            let texte = ecrire_ligne(ui, pos2(gauche, rect.center().y), Align2::LEFT_CENTER, nom, gras(15.0), BLANC, (libre.inner - gauche - 16.0).max(40.0));
+            let lien = ui.interact(texte.expand2(vec2(6.0, 8.0)), ui.scope_id().with("groupe"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Manage {nom}")));
+            souligner_lien(ui, texte, &lien, BLANC);
+            if lien.clicked() {
+                self.panneau = Some(Panneau::groupe(&self.coffre, self.actif));
+            }
+        }
         verrouiller
+    }
+
+    /// En petit, la colonne de gauche n'a pas la place : le groupe ouvert et ses présents tiennent sur une ligne.
+    fn bandeau(&mut self, ui: &mut Ui) {
+        let rect = ui.max_rect();
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, trait_net(ui.ctx(), TRAIT));
+        let presents = compter(self.fil().presents.len());
+        let compte = ui.painter().layout_no_wrap(presents.clone(), mono(12.5), BLANC);
+        let droite = Rect::from_min_max(pos2(rect.right() - BORD - compte.size().x, rect.top()), pos2(rect.right() - BORD, rect.bottom() - 1.0));
+        let gauche = Rect::from_min_max(pos2(rect.left() + BORD, rect.top()), pos2(droite.left() - 16.0, rect.bottom() - 1.0));
+
+        let (non_lus, pings) = self.fils.iter().fold((0, 0), |(n, p), fil| (n + fil.non_lus, p + fil.pings));
+        let nom = &self.coffre.contenu.groupes[self.actif].nom;
+        let groupes = ui.interact(gauche, ui.scope_id().with("groupes"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        groupes.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Groups, {nom}")));
+        let texte = ecrire_ligne(ui, gauche.left_center(), Align2::LEFT_CENTER, nom, gras(14.5), BLANC, gauche.width() - 64.0);
+        souligner_lien(ui, texte, &groupes, BLANC);
+        peindre_icone(ui, icone::derouler(), pos2(texte.right() + 14.0, gauche.center().y), 14.0, GRIS);
+        peindre_compte(ui, pos2(texte.right() + 28.0, gauche.center().y), Align2::LEFT_CENTER, non_lus, pings);
+
+        let membres = ui.interact(droite, ui.scope_id().with("membres"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        membres.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Manage {nom}, {presents}")));
+        let teinte = GRIS.lerp_to_gamma(BLANC, ui.ctx().animate_bool(membres.id.with("teinte"), membres.hovered() || membres.has_focus()));
+        ui.painter().galley_with_override_text_color(pos2(droite.left(), droite.center().y - compte.size().y / 2.0), compte, teinte);
+
+        if groupes.clicked() {
+            self.panneau = Some(Panneau::groupes(&self.coffre, self.actif, true));
+        } else if membres.clicked() {
+            self.panneau = Some(Panneau::groupe(&self.coffre, self.actif));
+        }
     }
 
     fn cote(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
-        let contenu = &self.coffre.contenu;
-        let mut ouvrir = None;
-        ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, TRAIT));
-        Frame::NONE.inner_margin(Margin { left: BORD as i8, right: 12, top: 20, bottom: 12 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if membre(ui, &contenu.pseudo, &contenu.cle_publique, Confiance::Moi) {
-                ouvrir = Some(Panneau::membre(contenu.cle_publique, &contenu.pseudo, false));
+        ui.painter().vline(rect.right() - 0.5, rect.y_range(), trait_net(ui.ctx(), TRAIT));
+        let (mut ouvrir, mut choisi) = (None, None);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(10.0);
+        ui.allocate_ui_with_layout(vec2(rect.width() - 8.0, 34.0), egui::Layout::right_to_left(Align::Center), |ui| {
+            if Bouton::new("New group", Genre::Discret).icone_seule(icone::ajouter()).montrer(ui).clicked() {
+                ouvrir = Some(Panneau::groupes(&self.coffre, self.actif, false));
             }
-            ui.add_space(22.0);
-            let compte = match self.presents.len() {
-                0 => "Personne d'autre ici".to_owned(),
-                1 => "1 autre présent".to_owned(),
-                n => format!("{n} autres présents"),
-            };
-            ui.label(RichText::new(compte).font(mono(12.5)).color(GRIS));
+            ui.painter().text(pos2(rect.left() + BORD, ui.max_rect().center().y), Align2::LEFT_CENTER, "Groups", mono(12.5), GRIS);
+        });
+        ui.add_space(4.0);
+        ScrollArea::vertical().id_salt("liste-groupes").max_height((rect.height() * 0.42).max(72.0)).auto_shrink([false, true]).show(ui, |ui| {
+            for (rang, (fil, groupe)) in self.fils.iter().zip(&self.coffre.contenu.groupes).enumerate() {
+                if ligne_groupe(ui, &groupe.nom, rang == self.actif, fil.non_lus, fil.pings, matches!(fil.lien, Lien::Coupe { .. })) {
+                    choisi = Some(rang);
+                }
+            }
+        });
+        ui.add_space(14.0);
+        ui.painter().hline(rect.left() + BORD..=rect.right() - BORD, ui.cursor().top(), trait_net(ui.ctx(), TRAIT));
+        Frame::NONE.inner_margin(Margin { left: BORD as i8, right: 12, top: 16, bottom: 12 }).show(ui, |ui| {
+            let contenu = &self.coffre.contenu;
+            ui.label(RichText::new(compter(self.fil().presents.len())).font(mono(12.5)).color(GRIS));
             ui.add_space(12.0);
             ScrollArea::vertical().id_salt("liste-presents").auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 14.0;
-                for present in &self.presents {
-                    let confiance = match (present.usurpe, contenu.verifie(&present.cle)) {
-                        (true, _) => Confiance::Usurpe,
-                        (false, true) => Confiance::Verifie,
-                        (false, false) => Confiance::AVerifier,
-                    };
-                    if membre(ui, &present.pseudo, &present.cle, confiance) {
-                        ouvrir = Some(Panneau::membre(present.cle, &present.pseudo, present.usurpe));
-                    }
-                }
+                ouvrir = lister_membres(ui, contenu, &self.fil().presents).or(ouvrir.take());
             });
         });
         if ouvrir.is_some() {
             self.panneau = ouvrir;
         }
+        if let Some(rang) = choisi {
+            self.changer_groupe(ui.ctx(), rang);
+        }
     }
 
     fn etat_lien(&self, ui: &mut Ui) {
-        let (message, couleur) = match &self.lien {
+        let (message, couleur) = match &self.fil().lien {
             Lien::Connecte => return,
-            Lien::Connexion => ("Connexion au relais.".to_owned(), GRIS),
+            Lien::Connexion => ("Connecting to the relay.".to_owned(), GRIS),
             Lien::Coupe { raison, reprise } => {
-                let reste = reprise.saturating_sub(self.lien_depuis.elapsed()).as_secs() + 1;
+                let reste = reprise.saturating_sub(self.fil().lien_depuis.elapsed()).as_secs() + 1;
                 ui.ctx().request_repaint_after_secs(1.0);
-                (format!("{raison} Nouvel essai dans {reste} s."), ROUGE)
+                (format!("{raison} Trying again in {reste} s."), ROUGE)
             }
         };
         Frame::NONE.inner_margin(Margin { left: BORD as i8, right: BORD as i8, top: 4, bottom: 10 }).show(ui, |ui| {
@@ -527,39 +323,183 @@ impl Conversation {
         });
     }
 
-    /// L'invite : ton pseudo, le signe « # » des sessions root, et le message aligné sur ceux du fil.
+    /// Qui écrit. La place est toujours réservée : le fil ne saute pas quand quelqu'un commence.
+    fn frappes(&mut self, ui: &mut Ui, marge: &Marge) {
+        const PERIODE: f64 = 1.2;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        let Some(texte) = self.fils[self.actif].frappes(ui.ctx()) else { return };
+        let anime = ui.style().animation_time > 0.0;
+        let temps = ui.input(|i| i.time);
+        for rang in 0..3 {
+            let phase = ((temps / PERIODE - f64::from(rang) * 0.16).fract() * std::f64::consts::TAU).sin().max(0.0) as f32;
+            let niveau = if anime { phase } else { 0.5 };
+            let centre = pos2(rect.left() + BORD + marge.signe / 2.0 + (rang as f32 - 1.0) * 7.0, rect.center().y);
+            ui.painter().circle_filled(centre, 2.0, TRAIT.lerp_to_gamma(BLANC, niveau));
+        }
+        if anime {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        let ligne = ecrire_ligne(ui, pos2(rect.left() + marge.texte, rect.center().y), Align2::LEFT_CENTER, &texte, mono(12.5), GRIS, rect.width() - marge.texte - BORD);
+        ui.interact(ligne, ui.scope_id().with("frappes"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, texte.as_str()));
+    }
+
+    /// À qui on répond, avec de quoi y renoncer.
+    fn citer(&mut self, ui: &mut Ui, marge: &Marge, lisible: bool) {
+        let fil = &mut self.fils[self.actif];
+        let Some(cite) = fil.reponse.and_then(|reference| fil.trouver(reference, &self.coffre.contenu)).filter(|b| !b.supprime) else {
+            fil.reponse = None;
+            return;
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+        ui.painter().hline(rect.x_range(), rect.top() + 0.5, trait_net(ui.ctx(), TRAIT));
+        peindre_icone(ui, icone::repondre(), pos2(rect.left() + BORD + marge.signe / 2.0, rect.center().y), 14.0, GRIS);
+        let croix = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(34.0, 34.0));
+        let debut = pos2(rect.left() + marge.texte, rect.center().y);
+        let nom = ecrire_ligne(ui, debut, Align2::LEFT_CENTER, &format!("Reply to {}", cite.auteur.nom()), gras(12.5), BLANC, rect.width() * 0.45);
+        let extrait = Rect::from_min_max(pos2(nom.right() + 12.0, rect.top()), pos2(croix.left() - 8.0, rect.bottom()));
+        peindre_extrait(ui, cite.resume(), extrait, GRIS, f32::from(u8::from(lisible)), &cite.chiffre);
+        let renoncer = ui.scope_builder(UiBuilder::new().max_rect(croix), |ui| Bouton::new("Cancel reply", Genre::Discret).icone_seule(icone::fermer()).montrer(ui).clicked()).inner;
+        if renoncer || self.panneau.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.fils[self.actif].reponse = None;
+        }
+    }
+
+    /// Ce que la liste des « @ » propose pour le mot en cours, s'il y en a un.
+    fn pings_possibles(&self, ctx: &egui::Context) -> Option<(Range<usize>, Vec<String>)> {
+        let saisie = &self.fil().saisie;
+        let curseur = TextEditState::load(ctx, champ_message())?.cursor.char_range()?.primary.index;
+        let place = mentions::en_cours(saisie, curseur.into())?;
+        let noms: Vec<&str> = self.fil().presents.iter().map(|p| p.pseudo.as_str()).collect();
+        let proposes: Vec<String> = mentions::proposer(&saisie[place.start + 1..place.end], &noms).into_iter().map(str::to_owned).collect();
+        (self.ping_ferme != Some(place.start) && !proposes.is_empty()).then_some((place, proposes))
+    }
+
+    fn poser_ping(&mut self, ctx: &egui::Context, place: Range<usize>, nom: &str) {
+        let ajout = format!("@{nom} ");
+        let saisie = &mut self.fils[self.actif].saisie;
+        if saisie.chars().count() + ajout.chars().count() > TEXTE_MAX {
+            return;
+        }
+        let curseur = saisie[..place.start].chars().count() + ajout.chars().count();
+        saisie.replace_range(place, &ajout);
+        let mut etat = TextEditState::load(ctx, champ_message()).unwrap_or_default();
+        etat.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(curseur))));
+        etat.store(ctx, champ_message());
+        ctx.memory_mut(|m| m.request_focus(champ_message()));
+        self.choix_ping = 0;
+    }
+
+    /// La liste au-dessus de la saisie. Renvoie le rang choisi à la souris.
+    fn lister_pings(&self, ui: &Ui, bas: egui::Pos2, noms: &[String]) -> Option<usize> {
+        const LIGNE: f32 = 32.0;
+        let largeur = (ui.max_rect().right() - bas.x - BORD).min(300.0);
+        // La hauteur se calcule : egui garderait celle de la liste précédente, et couperait les noms en plus.
+        let hauteur = LIGNE * (noms.len() as f32).min(6.5);
+        let zone = egui::Area::new(egui::Id::unique("pings")).order(Order::Foreground).fixed_pos(bas - vec2(0.0, hauteur + 2.0)).fade_in(false);
+        let cadre = Frame::NONE.fill(NOIR).stroke(trait_net(ui.ctx(), GRIS));
+        zone.show(ui.ctx(), |ui| {
+            cadre.show(ui, |ui| {
+                ui.set_width(largeur);
+                ui.set_height(hauteur);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut choisi = None;
+                ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    for (rang, nom) in noms.iter().enumerate() {
+                        let (rect, reponse) = ui.allocate_exact_size(vec2(largeur, LIGNE), Sense::click());
+                        let actif = rang == self.choix_ping;
+                        let (fond, encre) = if actif { (BLANC, NOIR) } else if reponse.hovered() { (TRAIT, BLANC) } else { (NOIR, BLANC) };
+                        ui.painter().rect_filled(rect, 0.0, fond);
+                        match self.fil().presents.iter().find(|p| p.pseudo == *nom) {
+                            // Le signe se lit sur fond noir, même sur la ligne choisie.
+                            Some(present) => {
+                                let signe = Rect::from_min_size(rect.min + vec2(6.0, 5.0), vec2(22.0, 22.0));
+                                ui.painter().rect_filled(signe, 0.0, NOIR);
+                                peindre_empreinte(ui.painter(), signe.min + vec2(1.0, 1.0), 20.0, &present.cle, if present.usurpe { ROUGE } else { BLANC });
+                            }
+                            None => peindre_icone(ui, icone::groupe(), pos2(rect.left() + 17.0, rect.center().y), 16.0, encre),
+                        }
+                        let ecrit = ecrire_ligne(ui, pos2(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, nom, gras(14.0), encre, largeur - 46.0);
+                        if nom == TOUS {
+                            ecrire_ligne(ui, pos2(ecrit.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, "pings the whole group", mono(12.5), if actif { NOIR } else { GRIS }, largeur - 90.0);
+                        }
+                        reponse.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, actif, format!("Ping {nom}")));
+                        if actif {
+                            ui.scroll_to_rect(rect, None);
+                        }
+                        if reponse.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            choisi = Some(rang);
+                        }
+                    }
+                });
+                choisi
+            })
+            .inner
+        })
+        .inner
+    }
+
+    /// L'invite : le signe « # » des sessions root sous ceux des membres, et le message aligné sur ceux du fil.
     fn composer(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
+        let marge = Marge::pour(ui.available_width());
+        let attentif = self.attentif(ui);
+
+        let proposes = if self.panneau.is_none() { self.pings_possibles(ui.ctx()) } else { None };
+        if let Some((place, noms)) = &proposes {
+            let touche = |touche| ui.input_mut(|i| i.consume_key(Modifiers::NONE, touche));
+            self.choix_ping = self.choix_ping.min(noms.len() - 1);
+            if touche(Key::ArrowDown) {
+                self.choix_ping = (self.choix_ping + 1) % noms.len();
+            }
+            if touche(Key::ArrowUp) {
+                self.choix_ping = (self.choix_ping + noms.len() - 1) % noms.len();
+            }
+            if touche(Key::Enter) || touche(Key::Tab) {
+                self.poser_ping(ui.ctx(), place.clone(), &noms[self.choix_ping]);
+            } else if touche(Key::Escape) {
+                self.ping_ferme = Some(place.start);
+            }
+        } else {
+            self.choix_ping = 0;
+            if !self.fil().saisie.contains('@') {
+                self.ping_ferme = None;
+            }
+        }
+        let haut = ui.cursor().top();
+        self.frappes(ui, &marge);
+        self.citer(ui, &marge, attentif);
         self.etat_lien(ui);
-        let seul = self.presents.is_empty();
-        let pret = !seul && !self.saisie.trim().is_empty() && self.lien == Lien::Connecte;
+
+        let seul = self.fil().presents.is_empty();
+        let pret = !seul && !self.fil().saisie.trim().is_empty() && self.fil().lien == Lien::Connecte;
         let mut envoyer = false;
         const MARGE: Margin = Margin::symmetric(0, 17);
         const HAUTEUR_MIN: f32 = 52.0;
         const HAUTEUR_MAX: f32 = 160.0;
-        const PLACE_BOUTON: f32 = 144.0;
-        let colonnes = Colonnes::pour(ui.available_width());
-        let gauche = if colonnes.empilees { BORD + 20.0 } else { colonnes.texte };
-        let largeur = ui.available_width() - gauche - PLACE_BOUTON - 8.0;
+        let place_bouton = if ui.available_width() < 520.0 { 128.0 } else { 136.0 };
+        let largeur = ui.available_width() - marge.texte - place_bouton - 8.0;
         // La zone grandit avec le texte, puis défile dans son cadre.
-        let contenu = ui.painter().layout(self.saisie.clone(), mono(14.5), BLANC, largeur).size().y;
+        let contenu = ui.painter().layout(self.fil().saisie.clone(), mono(14.5), BLANC, largeur).size().y;
         let hauteur = (contenu + MARGE.sum().y).clamp(HAUTEUR_MIN, HAUTEUR_MAX);
         let (zone, _) = ui.allocate_exact_size(vec2(ui.available_width(), hauteur), Sense::hover());
-        let invite = pos2(zone.left() + gauche - 10.0, zone.top() + HAUTEUR_MIN / 2.0);
-        ui.painter().text(invite, Align2::RIGHT_CENTER, "#", gras(14.5), if seul { GRIS } else { BLANC });
-        if !colonnes.empilees {
-            ecrire_ligne(ui, invite - vec2(18.0, 0.0), Align2::RIGHT_CENTER, &self.coffre.contenu.pseudo, mono(14.5), GRIS, colonnes.nom);
-        }
+        let invite = pos2(zone.left() + BORD + marge.signe / 2.0, zone.top() + HAUTEUR_MIN / 2.0);
+        ui.painter().text(invite, Align2::CENTER_CENTER, "#", gras(14.5), if seul { GRIS } else { BLANC });
 
-        let cadre = Rect::from_min_size(zone.min + vec2(gauche, 0.0), vec2(largeur, hauteur));
+        let cadre = Rect::from_min_size(zone.min + vec2(marge.texte, 0.0), vec2(largeur, hauteur));
         {
             let ui = &mut ui.new_child(UiBuilder::new().max_rect(cadre));
-            let indication = if seul { "Personne ne peut encore te lire" } else { "Écrire un message" };
+            let indication = match (seul, largeur > 330.0) {
+                (true, true) => "No one can read you yet",
+                (true, false) => "No one is here",
+                (false, true) => "Write a message, @ to ping someone",
+                (false, false) => "Message",
+            };
+            let fil = &mut self.fils[self.actif];
             let reponse = ScrollArea::vertical()
                 .id_salt("defilement-saisie")
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    TextEdit::multiline(&mut self.saisie)
+                    TextEdit::multiline(&mut fil.saisie)
                         .id(champ_message())
                         .hint_text(RichText::new(indication).font(mono(14.5)).color(GRIS))
                         .font(mono(14.5))
@@ -567,6 +507,8 @@ impl Conversation {
                         .frame(Frame::NONE.inner_margin(MARGE))
                         .desired_rows(1)
                         .desired_width(largeur)
+                        // La tabulation choisit un nom dans la liste des « @ » au lieu de passer au bouton suivant.
+                        .lock_focus(proposes.is_some())
                         .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                         .show(ui)
                         .response
@@ -577,18 +519,26 @@ impl Conversation {
             if self.panneau.is_none() && ui.memory(|m| m.focused().is_none()) {
                 reponse.request_focus();
             }
+            if reponse.changed() && self.coffre.contenu.frappe {
+                fil.dire_frappe();
+            }
             envoyer |= reponse.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             let trait_haut = Rect::from_min_max(pos2(zone.left(), zone.top() - 1.0), pos2(zone.right(), zone.top() + 0.5));
             souligner(ui.ctx(), &ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(zone.expand(1.0)), trait_haut, &reponse, TRAIT);
         }
-        let coin = Rect::from_min_size(pos2(zone.right() - PLACE_BOUTON - 6.0, zone.bottom() - HAUTEUR_MIN), vec2(PLACE_BOUTON - 6.0, HAUTEUR_MIN));
+        if let Some((place, noms)) = proposes
+            && let Some(rang) = self.lister_pings(ui, pos2(zone.left() + marge.texte - 12.0, haut), &noms)
+        {
+            self.poser_ping(ui.ctx(), place, &noms[rang]);
+        }
+        let coin = Rect::from_min_size(pos2(zone.right() - place_bouton - 6.0, zone.bottom() - HAUTEUR_MIN), vec2(place_bouton - 6.0, HAUTEUR_MIN));
         let ui = &mut ui.new_child(UiBuilder::new().max_rect(coin).layout(egui::Layout::right_to_left(Align::Center)));
-        envoyer |= Bouton::new("Envoyer", Genre::Principal).actif(pret).montrer(ui).clicked();
-        if Bouton::new("Envoyer une image", Genre::Discret).icone_seule(icone::image()).actif(!seul).montrer(ui).clicked() {
+        envoyer |= Bouton::new("Send", Genre::Principal).actif(pret).montrer(ui).clicked();
+        if Bouton::new("Send an image", Genre::Discret).icone_seule(icone::image()).actif(!seul).montrer(ui).clicked() {
             self.choisir_image(ui, None);
         }
         if envoyer && pret {
-            self.envoyer();
+            self.fils[self.actif].envoyer(&self.coffre.contenu);
             oublier_historique(ui.ctx(), champ_message());
         }
     }
@@ -606,17 +556,20 @@ impl Conversation {
 
     /// Une image glissée sur la fenêtre, ou collée.
     fn deposer_image(&mut self, ui: &mut Ui) {
+        if let Some(Panneau::CoffreFort(coffre_fort)) = &mut self.panneau {
+            return coffre_fort.glisser(ui);
+        }
         let (survol, depot) = ui.input(|i| {
             let collee = i.events.iter().find_map(|e| if let Event::PasteImage(pixels) = e { Some(Source::Pixels(pixels.clone())) } else { None });
             (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.first().map(|f| Source::Fichier(f.path().to_owned())).or(collee))
         });
-        let seul = self.presents.is_empty();
+        let seul = self.fil().presents.is_empty();
         if survol {
             let zone = ui.ctx().content_rect();
             let peintre = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("depot")));
             peintre.rect_filled(zone, 0.0, NOIR.gamma_multiply(0.88));
-            peintre.rect_stroke(zone.shrink(12.0), 0.0, Stroke::new(1.0, if seul { GRIS } else { BLANC }), egui::StrokeKind::Inside);
-            let consigne = if seul { "Personne n'est là pour la recevoir" } else { "Lâche l'image pour la préparer" };
+            peintre.rect_stroke(zone.shrink(12.0), 0.0, trait_net(ui.ctx(), if seul { GRIS } else { BLANC }), egui::StrokeKind::Inside);
+            let consigne = if seul { "No one is here to receive it" } else { "Drop the image to get it ready" };
             peintre.text(zone.center(), Align2::CENTER_CENTER, consigne, gras(18.0), if seul { GRIS } else { BLANC });
         }
         if !seul && let Some(source) = depot && matches!(self.panneau, None | Some(Panneau::Images(_))) {
@@ -624,150 +577,127 @@ impl Conversation {
         }
     }
 
-    fn envoyer_image(&mut self, photo: Photo) {
-        let Some(numero) = self.numeroter() else { return };
-        self.reseau.ordonner(Ordre::Image { id: numero, jpeg: photo.jpeg });
-        let image = Some(Vue::new(photo.pixels));
-        self.ajouter(Billet { numero, est_image: true, image, transfert: Some(0.0), ..Billet::new(Auteur::Moi, "Image".into()) });
-        self.limiter_images();
-    }
-
-    fn numeroter(&mut self) -> Option<u64> {
-        let octets = hasard::<8>().ok();
-        if octets.is_none() {
-            self.alerter("Le générateur aléatoire du système ne répond pas".into());
-        }
-        octets.map(u64::from_le_bytes)
-    }
-
-    fn envoyer(&mut self) {
-        let Some(numero) = self.numeroter() else { return };
-        let message = self.saisie.trim().to_owned();
-        self.saisie.zeroize();
-        self.reseau.ordonner(Ordre::Envoyer { id: numero, texte: message.clone() });
-        self.ajouter(Billet { numero, ..Billet::new(Auteur::Moi, message) });
-    }
-
-    fn attentif(&self, ui: &Ui) -> bool {
-        ui.input(|i| i.focused) || !self.coffre.contenu.brouiller_en_arriere_plan
-    }
-
-    fn fil(&mut self, ui: &mut Ui) {
-        let attentif = self.attentif(ui);
-        let duree = if ui.style().animation_time > 0.0 { 0.35 } else { 0.0 };
-        let lisible = ui.ctx().animate_bool_with_time(egui::Id::unique("lisible"), attentif, duree);
-
-        if self.billets.iter().all(|b| matches!(b.auteur, Auteur::Systeme { alerte: false })) && self.presents.is_empty() {
-            return self.accueil(ui);
-        }
-        let mut ouvrir = None;
-        ScrollArea::vertical().id_salt("fil").auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-            Frame::NONE.inner_margin(Margin { left: 0, right: BORD as i8, top: 14, bottom: 14 }).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut precedent: Option<&Billet> = None;
-                for billet in &self.billets {
-                    let suite = precedent.is_some_and(|p| p.auteur == billet.auteur && billet.arrive.duration_since(p.arrive) < GROUPE);
-                    let meme_minute = precedent.is_some_and(|p| p.heure == billet.heure);
-                    let verifie = matches!(&billet.auteur, Auteur::Membre { cle, usurpe: false, .. } if self.coffre.contenu.verifie(cle));
-                    match billet.peindre(ui, suite, meme_minute, lisible, verifie) {
-                        Clic::Aucun => {}
-                        Clic::Image(vue) => ouvrir = Some(Panneau::Agrandie(vue)),
-                        Clic::Auteur => {
-                            ouvrir = Some(match &billet.auteur {
-                                Auteur::Membre { cle, pseudo, usurpe } => Panneau::membre(*cle, pseudo, *usurpe),
-                                _ => Panneau::membre(self.coffre.contenu.cle_publique, &self.coffre.contenu.pseudo, false),
-                            });
-                        }
-                    }
-                    precedent = Some(billet);
-                }
-            });
-        });
-        if ouvrir.is_some() {
-            self.panneau = ouvrir;
-        }
-    }
-
-    fn accueil(&mut self, ui: &mut Ui) {
-        const TEXTE: f32 = 176.0;
-        let rect = ui.max_rect();
-        let ecran = Rect::from_min_max(rect.min, pos2(rect.right(), (rect.bottom() - TEXTE).max(rect.top() + 90.0)));
-        peindre_attente(ui, ecran, &self.coffre.contenu.cle_publique);
-        let largeur = (rect.width() - 2.0 * BORD).min(560.0);
-        let zone = Rect::from_min_size(pos2(rect.left() + BORD, ecran.bottom() + 14.0), vec2(largeur, TEXTE - 14.0));
-        ui.scope_builder(UiBuilder::new().max_rect(zone), |ui| {
-            titre(ui, "Personne d'autre dans le salon", 18.0);
-            paragraphe(ui, "Les messages passent en direct et ne sont gardés nulle part : il faut être connectés en même temps.", GRIS);
-            ui.add_space(6.0);
-            if Bouton::new("Inviter quelqu'un", Genre::Principal).montrer(ui).clicked() {
-                self.panneau = Some(Panneau::inviter(&self.coffre));
-            }
-        });
-    }
-
     fn ouvrir_panneau(&mut self, ui: &mut Ui) {
         let Some(mut panneau) = self.panneau.take() else { return };
-        let lisible = self.attentif(ui);
-        let suite = panneau.montrer(ui, &mut self.coffre, self.presents.len(), lisible);
-        match suite {
+        let etats: Vec<_> = self.fils.iter().map(|fil| (fil.non_lus, fil.pings, matches!(fil.lien, Lien::Coupe { .. }))).collect();
+        let situation = Situation { rang: self.actif, presents: &self.fils[self.actif].presents, groupes: &etats, lisible: self.attentif(ui) };
+        match panneau.montrer(ui, &mut self.coffre, situation) {
             Suite::Rester => self.panneau = Some(panneau),
             Suite::Fermer => {}
             Suite::Pseudo => {
-                self.reseau.ordonner(Ordre::Pseudo(self.coffre.contenu.pseudo.clone()));
+                for fil in &self.fils {
+                    fil.reseau.ordonner(Ordre::Pseudo(self.coffre.contenu.pseudo.clone()));
+                }
                 self.panneau = Some(panneau);
             }
             Suite::Confiance(cle) => {
-                let contenu = &self.coffre.contenu;
-                // Vérifier quelqu'un peut aussi démasquer un autre présent qui porte le même nom.
-                for present in &mut self.presents {
-                    present.usurpe = contenu.usurpe(&present.cle, &present.pseudo);
-                }
-                for billet in &mut self.billets {
-                    if let Auteur::Membre { cle: sienne, pseudo, usurpe } = &mut billet.auteur && *sienne == cle {
-                        *usurpe = contenu.usurpe(&cle, pseudo);
-                    }
+                for fil in &mut self.fils {
+                    fil.rejuger(&self.coffre.contenu, cle);
                 }
                 self.panneau = Some(panneau);
             }
-            Suite::Image(photo) => self.envoyer_image(photo),
-            Suite::Reconnecter => {
-                self.presents.clear();
-                self.billets.clear();
-                self.lecteurs.clear();
-                self.a_bruler.clear();
-                self.foule_signalee = false;
-                self.lien = Lien::Connexion;
-                self.reseau = connecter(ui.ctx(), &self.coffre);
+            Suite::Image(photo) => self.fils[self.actif].envoyer_image(photo),
+            Suite::Ouvrir(suivant) => self.panneau = Some(suivant),
+            Suite::ChangerGroupe(rang) => self.changer_groupe(ui.ctx(), rang),
+            Suite::GroupeAjoute => {
+                let contenu = &self.coffre.contenu;
+                self.fils.extend(contenu.groupes[self.fils.len()..].iter().map(|groupe| Fil::new(connecter(ui.ctx(), contenu, groupe))));
+                self.changer_groupe(ui.ctx(), self.fils.len() - 1);
             }
-            Suite::Bruler => self.bruler(ui.ctx()),
+            Suite::GroupeQuitte(rang) => {
+                // Sa connexion se ferme avec lui.
+                self.fils.remove(rang);
+                let suivant = rang.saturating_sub(1);
+                self.actif = usize::MAX;
+                self.changer_groupe(ui.ctx(), suivant);
+                liberer_images(ui.ctx());
+            }
+            Suite::Bruler => {
+                self.fils[self.actif].bruler();
+                oublier_historique(ui.ctx(), champ_message());
+                liberer_images(ui.ctx());
+            }
         }
     }
 }
 
 impl Drop for Conversation {
     fn drop(&mut self) {
-        self.saisie.zeroize();
-        if self.a_enregistrer.is_some() {
+        if self.fils.iter().any(|fil| fil.a_enregistrer.is_some()) {
             // La clé a pu être retirée : il n'y a plus d'écran pour le dire, et seuls des pseudos sont perdus.
             let _ = self.coffre.enregistrer();
         }
     }
 }
 
-fn connecter(ctx: &egui::Context, coffre: &Coffre) -> Reseau {
-    let contenu = &coffre.contenu;
-    let acces = Acces {
-        relais: contenu.relais.clone(),
-        secret: contenu.secret_salon.into(),
-        cle_privee: contenu.cle_privee.into(),
-        pseudo: contenu.pseudo.clone(),
-    };
-    let ctx = ctx.clone();
-    Reseau::demarrer(acces, move || ctx.request_repaint())
+fn compter(autres: usize) -> String {
+    match autres {
+        0 => "No one else here".to_owned(),
+        n => format!("{} people here", n + 1),
+    }
+}
+
+/// Un groupe dans une liste : son nom, et ce qui y attend. Renvoie vrai quand on le choisit.
+pub fn ligne_groupe(ui: &mut Ui, nom: &str, ouvert: bool, non_lus: usize, pings: usize, coupe: bool) -> bool {
+    let (rect, reponse) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let survol = ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus());
+    // Le dernier point à droite est le filet de la colonne.
+    ui.painter().rect_filled(rect.with_max_x(rect.right() - 1.0), 0.0, NOIR.lerp_to_gamma(ETEINT, if ouvert { 1.0 } else { survol }));
+    if ouvert {
+        ui.painter().rect_filled(rect.with_max_x(rect.left() + 3.0), 0.0, BLANC);
+    }
+    let attend = non_lus > 0;
+    let compte = peindre_compte(ui, pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, non_lus, pings);
+    let mut droite = compte.map_or(rect.right() - 12.0, |place| place.left() - 8.0);
+    if coupe {
+        peindre_icone(ui, icone::alerte(), pos2(droite - 8.0, rect.center().y), 15.0, ROUGE);
+        droite -= 24.0;
+    }
+    let (police, encre) = if ouvert || attend { (gras(14.0), BLANC) } else { (mono(14.0), GRIS.lerp_to_gamma(BLANC, survol)) };
+    ecrire_ligne(ui, pos2(rect.left() + BORD, rect.center().y), Align2::LEFT_CENTER, nom, police, encre, droite - rect.left() - BORD);
+    let etat = [
+        attend.then(|| format!(", {non_lus} unread")),
+        (pings > 0).then(|| format!(", {pings} ping{}", if pings > 1 { "s" } else { "" })),
+        coupe.then(|| ", offline".to_owned()),
+    ];
+    let libelle = format!("Group {nom}{}", etat.into_iter().flatten().collect::<String>());
+    reponse.widget_info(|| WidgetInfo::selected(Role::Button, true, ouvert, &libelle));
+    reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Les messages en attente. Un ping inverse les couleurs, pour se voir sans compter.
+fn peindre_compte(ui: &Ui, place: egui::Pos2, ancrage: Align2, non_lus: usize, pings: usize) -> Option<Rect> {
+    if non_lus == 0 {
+        return None;
+    }
+    let ecrire = |n: usize| if n > 99 { "99+".to_owned() } else { n.to_string() };
+    let texte = if pings > 0 { format!("@{}", ecrire(pings)) } else { ecrire(non_lus) };
+    let galley = ui.painter().layout_no_wrap(texte, gras(11.5), BLANC);
+    let rect = ancrage.anchor_size(place, vec2((galley.size().x + 10.0).max(20.0), 18.0));
+    let (fond, encre) = if pings > 0 { (BLANC, NOIR) } else { (TRAIT, BLANC) };
+    ui.painter().rect_filled(rect, 0.0, fond);
+    ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, encre);
+    Some(rect)
+}
+
+/// L'utilisateur, puis les présents. Renvoie la fiche de celui sur qui on clique.
+pub fn lister_membres(ui: &mut Ui, contenu: &Contenu, presents: &[Present]) -> Option<Panneau> {
+    let mut fiche = membre(ui, "Me", &contenu.cle_publique, Confiance::Moi).then(|| Panneau::membre(contenu.cle_publique, &contenu.pseudo, false));
+    for present in presents {
+        let confiance = match (present.usurpe, contenu.verifie(&present.cle)) {
+            (true, _) => Confiance::Usurpe,
+            (false, true) => Confiance::Verifie,
+            (false, false) => Confiance::AVerifier,
+        };
+        if membre(ui, &present.pseudo, &present.cle, confiance) {
+            fiche = Some(Panneau::membre(present.cle, &present.pseudo, present.usurpe));
+        }
+    }
+    fiche
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Confiance {
+pub enum Confiance {
     Moi,
     Verifie,
     AVerifier,
@@ -775,15 +705,15 @@ enum Confiance {
 }
 
 /// Un membre : son signe en points, son pseudo, puis son adresse une fois qu'elle est prouvée. Un clic ouvre sa fiche.
-fn membre(ui: &mut Ui, pseudo: &str, cle: &[u8; 32], confiance: Confiance) -> bool {
+pub fn membre(ui: &mut Ui, pseudo: &str, cle: &[u8; 32], confiance: Confiance) -> bool {
     const SIGNE: f32 = 30.0;
     const BADGE: f32 = 16.0;
     let (rect, reponse) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let adresse = Adresse::de_cle(cle);
     let (couleur, etat) = match confiance {
         Confiance::Moi | Confiance::Verifie => (BLANC, adresse.courte()),
-        Confiance::AVerifier => (BLANC, "à vérifier".to_owned()),
-        Confiance::Usurpe => (ROUGE, "autre adresse".to_owned()),
+        Confiance::AVerifier => (BLANC, "unverified".to_owned()),
+        Confiance::Usurpe => (ROUGE, "different address".to_owned()),
     };
     peindre_empreinte(ui.painter(), rect.min + vec2(0.0, 2.0), SIGNE, cle, couleur);
     let x = rect.left() + SIGNE + 12.0;
@@ -798,195 +728,6 @@ fn membre(ui: &mut Ui, pseudo: &str, cle: &[u8; 32], confiance: Confiance) -> bo
     souligner_lien(ui, ligne, &reponse, teinte);
     reponse.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{pseudo}, {etat}")));
     reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
-}
-
-/// Les colonnes du fil : heure, pseudo aligné à droite, texte. En petit, le pseudo passe au-dessus du texte.
-struct Colonnes {
-    empilees: bool,
-    nom: f32,
-    texte: f32,
-}
-
-impl Colonnes {
-    fn pour(largeur: f32) -> Self {
-        if largeur < 520.0 {
-            return Self { empilees: true, nom: largeur - 2.0 * BORD - 60.0, texte: BORD };
-        }
-        Self { empilees: false, nom: 104.0, texte: BORD + 48.0 + 104.0 + 28.0 }
-    }
-}
-
-enum Clic {
-    Aucun,
-    Auteur,
-    Image(Vue),
-}
-
-const IMAGE_MAX: Vec2 = vec2(360.0, 280.0);
-const IMAGE_ATTENDUE: Vec2 = vec2(200.0, 112.0);
-
-impl Billet {
-    fn new(auteur: Auteur, texte: String) -> Self {
-        Self {
-            numero: 0,
-            auteur,
-            texte: Zeroizing::new(texte),
-            chiffre: Vec::new(),
-            heure: chrono::Local::now().format("%H:%M").to_string(),
-            arrive: Instant::now(),
-            destinataires: None,
-            recus: Vec::new(),
-            est_image: false,
-            image: None,
-            transfert: None,
-        }
-    }
-
-    fn est_alerte(&self) -> bool {
-        self.auteur == Auteur::Systeme { alerte: true }
-    }
-
-    /// Part du message déjà déchiffrée à l'écran.
-    fn avancee(&self, ui: &Ui) -> f32 {
-        if ui.style().animation_time == 0.0 {
-            return 1.0;
-        }
-        let duree = (0.25 + self.texte.chars().count() as f32 * 0.012).min(0.9);
-        let t = self.arrive.elapsed().as_secs_f32() / duree;
-        if t < 1.0 {
-            ui.ctx().request_repaint();
-        }
-        t.min(1.0)
-    }
-
-    fn peindre(&self, ui: &mut Ui, suite: bool, meme_minute: bool, lisible: f32, verifie: bool) -> Clic {
-        const PLACE_SUIVI: f32 = 96.0;
-        const BADGE: f32 = 15.0;
-        let largeur = ui.available_width();
-        let colonnes = Colonnes::pour(largeur + BORD);
-        let (pseudo, couleur_nom, couleur) = match &self.auteur {
-            Auteur::Systeme { alerte: true } => ("", ROUGE, ROUGE),
-            Auteur::Systeme { alerte: false } => ("", GRIS, GRIS),
-            Auteur::Membre { pseudo, usurpe, .. } => (pseudo.as_str(), if *usurpe { ROUGE } else { BLANC }, BLANC),
-            Auteur::Moi => ("moi", GRIS, BLANC),
-        };
-        let systeme = pseudo.is_empty();
-        let moi = self.auteur == Auteur::Moi;
-        let place_suivi = if moi && !colonnes.empilees { PLACE_SUIVI } else { 0.0 };
-        let place_texte = (largeur - colonnes.texte - place_suivi).min(680.0);
-        let galley = composer_texte(ui, &self.texte, couleur, place_texte);
-        let cadre_image = match &self.image {
-            Some(vue) => Some(vue.ajuster(IMAGE_MAX.min(vec2(place_texte, IMAGE_MAX.y)))),
-            None => self.transfert.map(|_| IMAGE_ATTENDUE),
-        };
-        let corps = cadre_image.map_or(galley.size().y, |taille| taille.y + 8.0);
-        let haut = if suite { 2.0 } else { 12.0 };
-        let entete = if colonnes.empilees && !suite && !systeme { 22.0 } else { 0.0 };
-        let pied = if colonnes.empilees && moi { 18.0 } else { 0.0 };
-        let (rect, reponse) = ui.allocate_exact_size(vec2(largeur, haut + entete + corps + pied), if systeme { Sense::hover() } else { Sense::click() });
-        let mut place_nom = None;
-        let origine = pos2(rect.left() + colonnes.texte, rect.top() + haut + entete);
-        let place_badge = if verifie { BADGE + 6.0 } else { 0.0 };
-        if ui.is_rect_visible(rect) {
-            // Première ligne de texte : l'heure, le pseudo et le suivi s'alignent dessus.
-            let ligne = rect.top() + haut + 11.0;
-            if colonnes.empilees {
-                if !suite && !systeme {
-                    let nom = ecrire_ligne(ui, pos2(rect.left() + BORD, ligne), Align2::LEFT_CENTER, pseudo, gras(14.5), couleur_nom, colonnes.nom - place_badge);
-                    ui.painter().text(pos2(nom.right() + 10.0 + place_badge, ligne), Align2::LEFT_CENTER, &self.heure, mono(12.5), GRIS);
-                    if verifie {
-                        peindre_icone(ui, icone::verifie(), pos2(nom.right() + 6.0 + BADGE / 2.0, ligne), BADGE, BLANC);
-                    }
-                    place_nom = Some(nom);
-                }
-            } else {
-                if !meme_minute {
-                    ui.painter().text(pos2(rect.left() + BORD, ligne), Align2::LEFT_CENTER, &self.heure, mono(12.5), GRIS);
-                }
-                if !suite && !systeme {
-                    let droite = rect.left() + colonnes.texte - 28.0;
-                    place_nom = Some(ecrire_ligne(ui, pos2(droite, ligne), Align2::RIGHT_CENTER, pseudo, gras(14.5), couleur_nom, colonnes.nom));
-                    if verifie {
-                        peindre_icone(ui, icone::verifie(), pos2(droite + 6.0 + BADGE / 2.0, ligne), BADGE, BLANC);
-                    }
-                }
-            }
-            let part = self.avancee(ui) * lisible;
-            // Mes propres messages partent en clair de mon clavier : ils n'ont rien à déchiffrer à l'arrivée.
-            let part = if moi { lisible } else { part };
-            match (&self.image, cadre_image) {
-                (Some(vue), Some(taille)) => vue.peindre(ui.painter(), Rect::from_min_size(origine + vec2(0.0, 2.0), taille), part, &self.chiffre),
-                (None, Some(taille)) => peindre_reception(ui, reponse.id, Rect::from_min_size(origine + vec2(0.0, 2.0), taille), self.transfert.unwrap_or_default()),
-                _ => peindre_message(ui.painter(), origine, &galley, &self.chiffre, part, couleur, GRIS),
-            }
-            if moi {
-                let (place, ancrage) = if colonnes.empilees { (pos2(rect.left() + BORD, rect.bottom()), Align2::LEFT_BOTTOM) } else { (pos2(rect.right(), ligne), Align2::RIGHT_CENTER) };
-                ui.painter().text(place, ancrage, self.suivi(), mono(12.5), GRIS);
-            }
-        }
-        let fiche = place_nom.is_some_and(|nom| {
-            let lien = ui.interact(nom.expand2(vec2(4.0, 3.0)), reponse.id.with("fiche"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Adresse : {pseudo}")));
-            souligner_lien(ui, nom, &lien, couleur_nom);
-            lien.clicked()
-        });
-        let agrandie = self.image.as_ref().zip(cadre_image).filter(|(_, taille)| {
-            let image = ui.interact(Rect::from_min_size(origine + vec2(0.0, 2.0), *taille), reponse.id.with("image"), Sense::click());
-            image.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Agrandir l'image de {pseudo}")));
-            if image.has_focus() {
-                ui.painter().rect_stroke(image.rect.expand(3.0), 0.0, Stroke::new(1.0, GRIS), egui::StrokeKind::Inside);
-            }
-            image.on_hover_cursor(CursorIcon::ZoomIn).clicked()
-        });
-        if systeme {
-            reponse.widget_info(|| WidgetInfo::labeled(Role::Label, true, self.texte.as_str()));
-        } else {
-            self.menu(reponse);
-        }
-        match agrandie {
-            Some((vue, _)) => Clic::Image(vue.clone()),
-            None if fiche => Clic::Auteur,
-            None => Clic::Aucun,
-        }
-    }
-
-    fn suivi(&self) -> String {
-        match (&self.destinataires, self.transfert) {
-            (None, _) => "envoi".to_owned(),
-            (Some(d), _) if d.is_empty() => "non reçu".to_owned(),
-            (Some(d), _) if self.recus.len() >= d.len() => "reçu".to_owned(),
-            (_, Some(part)) => format!("envoi {:.0} %", part * 100.0),
-            (Some(d), None) => format!("reçu {}/{}", self.recus.len(), d.len()),
-        }
-    }
-
-    fn menu(&self, reponse: egui::Response) {
-        reponse.widget_info(|| WidgetInfo::labeled(Role::Label, true, self.texte.as_str()));
-        if self.image.is_some() || self.transfert.is_some() {
-            return;
-        }
-        reponse.on_hover_cursor(CursorIcon::Default).context_menu(|ui| {
-            if Bouton::new("Copier le message", Genre::Discret).montrer(ui).clicked() {
-                copier_un_moment(self.texte.to_string());
-                ui.close();
-            }
-        });
-    }
-}
-
-/// Une image en route : ses cases s'allument à mesure que les morceaux arrivent.
-fn peindre_reception(ui: &Ui, id: egui::Id, rect: Rect, part: f32) {
-    const CASE: f32 = 16.0;
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, TRAIT), egui::StrokeKind::Inside);
-    let (colonnes, rangees) = ((rect.width() / CASE) as usize, ((rect.height() - 34.0) / CASE) as usize);
-    let marge = vec2(rect.width() - colonnes as f32 * CASE, 16.0) / 2.0;
-    let part = ui.ctx().animate_value_with_time(id.with("reception"), part, ui.style().animation_time);
-    for rang in 0..colonnes * rangees {
-        let centre = rect.min + marge + vec2((rang % colonnes) as f32 + 0.5, (rang / colonnes) as f32 + 0.5) * CASE;
-        let allumee = rang as f32 / ((colonnes * rangees) as f32) < part;
-        peindre_octet(ui.painter(), centre, 15.0, brasser(rang as u64 * 7919 + 13), if allumee { GRIS } else { ETEINT });
-    }
-    ui.painter().text(rect.left_bottom() + vec2(12.0, -10.0), Align2::LEFT_BOTTOM, format!("Image, {:.0} %", part * 100.0), mono(12.5), GRIS);
 }
 
 #[cfg(test)]
