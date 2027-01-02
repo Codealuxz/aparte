@@ -1,128 +1,244 @@
-# Teste, compile pour Mac, Windows et Linux, puis lance chaque version sur une vraie machine de son système.
-# Le dossier à copier sur la clé est dans « aparte-cle », en bas de la page du passage.
+# Compile pour Mac, Windows et Linux, puis vérifie que chaque version affiche sa fenêtre.
+# Quand le numéro de version d'appli/Cargo.toml est nouveau, publie aussi cette version sur GitHub.
+# Les tests se lancent avec ./tester.sh avant d'envoyer : ici, seules les pull requests les passent.
 name: Compiler
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    # Rien de tout ça n'entre dans l'appli. Un nouveau numéro de version change Cargo.toml, donc il passe toujours.
+    paths-ignore:
+      - "**.md"
+      - "captures/**"
+      - "relais/**"
+      - "appli/tests/**"
+      - "appli/examples/**"
+      - LICENSE
+      - .gitignore
+      - tester.sh
   pull_request:
+    paths-ignore: ["**.md", "captures/**", LICENSE]
   workflow_dispatch:
+    inputs:
+      essai:
+        description: Préparer la publication en brouillon, sans rien publier
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: compiler-${{ github.ref }}
-  cancel-in-progress: true
+  # Sur main, un passage interrompu pourrait laisser une version à moitié publiée.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  RUSTUP_TOOLCHAIN: "1.100.0"
+  # La même que sur les machines de GitHub, pour ne rien télécharger. À remonter quand elles en changent.
+  VERSION_RUST: "1.100.1"
   CARGO_TERM_COLOR: always
 
-jobs:
-  relais:
-    name: Tests du relais
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: relais
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          package_json_file: relais/package.json
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm audit --prod
-      - run: node --test
+# Le nommer active pipefail, et évite PowerShell sous Windows.
+defaults:
+  run:
+    shell: bash
 
-  appli:
-    name: Tests de l'appli
-    runs-on: macos-26
-    timeout-minutes: 45
+jobs:
+  version:
+    name: Chercher une nouvelle version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      nouvelle: ${{ steps.version.outputs.nouvelle }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          package_json_file: relais/package.json
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - name: Installer le relais, que les tests lancent pour de vrai
-        working-directory: relais
-        run: pnpm install --frozen-lockfile
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ESSAI: ${{ inputs.essai }}
+        run: .github/publier.sh >> "$GITHUB_OUTPUT"
+
+  mac:
+    name: Mac
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - *code
+      - &rust
+        name: Préparer Rust
+        run: |
+          if [[ "$(rustc --version)" != "rustc $VERSION_RUST "* ]]; then
+            rustup toolchain install "$VERSION_RUST" --profile minimal
+            rustup default "$VERSION_RUST"
+            # Le nom du cache dépend de toutes les versions installées, même inutilisées.
+            rustup toolchain uninstall stable
+          fi
+      - run: rustup target add x86_64-apple-darwin
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: appli
-      - name: Tests
-        working-directory: appli
-        run: cargo test --locked -- --test-threads=3
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ./fabriquer.sh mac
+      # Les artefacts perdent le droit d'exécution : l'archive le garde.
+      - run: tar -cf "$RUNNER_TEMP/mac.tar" -C sortie/APARTE .
+      - &lancer
+        name: L'appli affiche sa fenêtre
+        run: |
+          cd sortie/APARTE
+          journal="$RUNNER_TEMP/journal.txt"
+          case "$RUNNER_OS" in
+            Windows) commande=(./aparte.exe) ;;
+            macOS) commande=(aparte.app/Contents/MacOS/aparte) ;;
+            Linux)
+              commande=(sh ./aparte-linux.sh)
+              export DISPLAY=:99
+              Xvfb "$DISPLAY" -screen 0 1280x1024x24 > /dev/null 2>&1 &
+              timeout 10 bash -c 'until xwininfo -root > /dev/null 2>&1; do sleep 0.1; done'
+              ;;
+          esac
+          fenetre_visible() {
+            case "$RUNNER_OS" in
+              Windows) [[ "$(powershell -NoProfile -Command "(Get-Process aparte).MainWindowTitle" | tr -d '\r')" == aparte ]] ;;
+              Linux) [[ "$(xwininfo -name aparte 2> /dev/null)" == *IsViewable* ]] ;;
+              macOS) [[ "$(osascript -l JavaScript -e "
+                ObjC.import('CoreGraphics')
+                const fenetres = ObjC.castRefToObject(\$.CGWindowListCopyWindowInfo(\$.kCGWindowListOptionOnScreenOnly, 0))
+                ObjC.deepUnwrap(fenetres).some((f) => f.kCGWindowOwnerPID === $appli && f.kCGWindowBounds.Height > 300)
+              ")" == true ]] ;;
+            esac
+          }
+          echec() {
+            cat "$journal"
+            echo "::error::aparte $1"
+            exit 1
+          }
+          SECONDS=0
+          "${commande[@]}" > "$journal" 2>&1 &
+          appli=$!
+          until fenetre_visible; do
+            kill -0 "$appli" 2> /dev/null || echec "s'est fermé tout seul"
+            (( SECONDS < 60 )) || echec "tourne sans afficher sa fenêtre"
+            sleep 0.5
+          done
+          echo "Fenêtre affichée en $SECONDS s"
+          # Un plantage juste après la première image doit se voir aussi.
+          sleep 2
+          kill "$appli" 2> /dev/null || echec "s'est fermé juste après avoir affiché sa fenêtre"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: partie-mac
+          path: ${{ runner.temp }}/mac.tar
+          retention-days: 1
+          if-no-files-found: error
 
-  compiler:
-    name: Compiler ${{ matrix.systeme }}
+  linux:
+    name: Linux ${{ matrix.processeur }}
     runs-on: ${{ matrix.machine }}
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - systeme: mac
-            machine: macos-26
-            cibles: aarch64-apple-darwin x86_64-apple-darwin
-          - systeme: windows
+          - processeur: x64
             machine: ubuntu-24.04
-            cibles: x86_64-pc-windows-gnu
-          - systeme: linux
-            machine: ubuntu-24.04
-            cibles: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          - processeur: arm64
+            machine: ubuntu-24.04-arm
+    env:
+      PROCESSEUR: ${{ matrix.processeur }}
+      PAQUETS: mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 x11-utils xvfb
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Installer Rust et ses cibles
-        env:
-          CIBLES: ${{ matrix.cibles }}
+      - *code
+      - *rust
+      - &paquets
+        name: Installer les paquets
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          xargs rustup target add <<< "$CIBLES"
-      - name: Installer mingw-w64
-        if: matrix.systeme == 'windows'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          read -ra paquets <<< "$PAQUETS"
+          installer() { sudo apt-get install -y --no-install-recommends "${paquets[@]}"; }
+          # La liste des paquets déjà présente suffit presque toujours, et la mettre à jour prend 15 s.
+          installer || { sudo apt-get update && installer; }
       - name: Installer Zig et cargo-zigbuild
-        if: matrix.systeme == 'linux'
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/pip" install --only-binary=:all: cargo-zigbuild==0.25.1 ziglang==0.17.1
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: appli
-          key: ${{ matrix.systeme }}
-      - name: Compiler
-        env:
-          SYSTEME: ${{ matrix.systeme }}
-        run: ./fabriquer.sh "$SYSTEME"
-      # Les artefacts perdent le droit d'exécution : l'archive le garde.
-      - run: tar -cf "$RUNNER_TEMP/${{ matrix.systeme }}.tar" -C sortie/APARTE .
+      - *cache
+      - run: ./fabriquer.sh "linux-$PROCESSEUR"
+      - run: tar -cf "$RUNNER_TEMP/linux-$PROCESSEUR.tar" -C sortie/APARTE .
+      - *lancer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: partie-${{ matrix.systeme }}
-          path: ${{ runner.temp }}/${{ matrix.systeme }}.tar
+          name: partie-linux-${{ matrix.processeur }}
+          path: ${{ runner.temp }}/linux-${{ matrix.processeur }}.tar
           retention-days: 1
           if-no-files-found: error
 
+  windows:
+    name: Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PAQUETS: gcc-mingw-w64-x86-64-win32
+    steps:
+      - *code
+      - *rust
+      - run: rustup target add x86_64-pc-windows-gnu
+      - *paquets
+      - *cache
+      # Ici, car ce travail a déjà les bibliothèques et finit bien avant celui du Mac.
+      - name: Réunir les licences des bibliothèques
+        run: python3 -I .github/licences.py LICENCES-BIBLIOTHEQUES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licences
+          path: LICENCES-BIBLIOTHEQUES.txt
+          if-no-files-found: error
+      - run: ./fabriquer.sh windows
+      - run: tar -cf "$RUNNER_TEMP/windows.tar" -C sortie/APARTE .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: partie-windows
+          path: ${{ runner.temp }}/windows.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  lancer-windows:
+    name: Lancer sur Windows
+    needs: windows
+    # La plus ancienne machine proposée : ce qui marche là marche aussi sur les Windows plus récents.
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: partie-windows
+      - &ouvrir
+        name: Ouvrir l'archive
+        run: mkdir -p sortie/APARTE && tar -xf ./*.tar -C sortie/APARTE
+      - *lancer
+
+  lancer-mac-intel:
+    name: Lancer sur un Mac Intel
+    # Seulement avant de publier, car les machines Mac se font attendre. Celle-ci a aussi un macOS plus ancien.
+    needs: [version, mac]
+    if: needs.version.outputs.nouvelle == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: partie-mac
+      - *ouvrir
+      - *lancer
+
   assembler:
     name: Assembler la clé
-    needs: [relais, appli, compiler]
+    needs: [mac, linux, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -133,64 +249,91 @@ jobs:
       - name: Réunir les trois systèmes
         run: |
           mkdir APARTE
-          for partie in mac windows linux; do tar -xf "$partie.tar" -C APARTE; done
+          for partie in mac windows linux-x64 linux-arm64; do tar -xf "$partie.tar" -C APARTE; done
           (cd APARTE && find . -type f -print0 | sort -z | xargs -0 sha256sum) | tee sommes.txt
           mv sommes.txt APARTE/SHA256SUMS
           zip -qry aparte-cle.zip APARTE
+      - name: Relire l'archive
+        run: |
+          unzip -q aparte-cle.zip -d relue
+          cd relue/APARTE
+          sha256sum --check --quiet SHA256SUMS
+          for programme in aparte.app/Contents/MacOS/aparte aparte.exe aparte-linux-x64 aparte-linux-arm64; do
+            [ -x "$programme" ] || { echo "::error::$programme manque ou n'est pas exécutable"; exit 1; }
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aparte-cle
           path: aparte-cle.zip
+          compression-level: 0
           if-no-files-found: error
 
-  essayer:
-    name: Lancer sur ${{ matrix.machine }}
-    needs: assembler
-    runs-on: ${{ matrix.machine }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [windows-2025, windows-2022, ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-15-intel]
-    defaults:
-      run:
-        shell: bash
+  publier:
+    name: Publier la version
+    needs: [version, assembler, lancer-windows, lancer-mac-intel]
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.nouvelle == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: aparte-cle
-      - name: Ouvrir l'archive
+          pattern: "{aparte-cle,licences}"
+          merge-multiple: true
+          path: publication
+      - name: Publier si le numéro de version est nouveau
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ESSAI: ${{ inputs.essai }}
+        run: .github/publier.sh publication
+
+  # Le code d'une autre personne n'a pas été testé avant d'arriver ici.
+  relais:
+    name: Tests du relais
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relais
+    steps:
+      - *code
+      - &pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: relais/package.json
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --prod
+      - run: node --test
+
+  appli:
+    name: Tests de l'appli
+    if: github.event_name == 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - *code
+      - *pnpm
+      - *node
+      - name: Installer le relais, que les tests lancent pour de vrai
+        working-directory: relais
+        run: pnpm install --frozen-lockfile
+      - *rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: appli
+      - name: Tests
+        working-directory: appli
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then
-            powershell -NoProfile -Command "Expand-Archive aparte-cle.zip ."
-          else
-            unzip -q aparte-cle.zip
-          fi
-      - name: Installer un écran virtuel
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
-      - name: L'appli démarre et reste ouverte
-        run: |
-          cd APARTE
-          case "$RUNNER_OS" in
-            Windows) ./aparte.exe > ../journal.txt 2>&1 & ;;
-            macOS) ./aparte.app/Contents/MacOS/aparte > ../journal.txt 2>&1 & ;;
-            Linux) xvfb-run -a sh ./aparte-linux.sh > ../journal.txt 2>&1 & ;;
-          esac
-          appli=$!
-          sleep 20
-          if ! kill -0 "$appli" 2>/dev/null; then
-            cat ../journal.txt
-            echo "::error::aparte s'est fermé tout seul"
-            exit 1
-          fi
-          cat ../journal.txt
-          if [ "$RUNNER_OS" = Windows ]; then
-            fenetre=$(powershell -NoProfile -Command "(Get-Process aparte).MainWindowTitle" | tr -d '\r')
-            echo "Fenêtre affichée : « $fenetre »"
-            if [ "$fenetre" != aparte ]; then
-              echo "::error::aparte tourne sans afficher sa fenêtre"
-              exit 1
-            fi
-          fi
-          kill "$appli"
+          cargo test --locked -- --test-threads=3
+          cargo test --locked --features barre-integree --test echelles
