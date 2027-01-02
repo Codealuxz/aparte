@@ -142,11 +142,11 @@ test("une connexion refusée est détruite même si le client ne ferme jamais", 
 test("un /64 IPv6 compte comme une seule adresse, quelle que soit son écriture", async () => {
   const ecritures = (i) => [`2001:db8::${i}`, `2001:0DB8:0000:0000:${i}::1`, `2001:db8:0:0:0:${i}:0:1`][i % 3];
   const membres = [];
-  for (let i = 1; i <= 30; i++) membres.push(await entrer(salonNumero(i), venantDe(ecritures(i))));
+  for (let i = 1; i <= 90; i++) membres.push(await entrer(salonNumero(i), venantDe(ecritures(i))));
   assert.equal(await statutRefus(`/salon/${salonNumero(99)}`, venantDe("2001:db8::ffff:1")), 429);
   membres.push(await entrer(salonNumero(99), venantDe("2001:db8:0:1::1")));
 
-  for (let i = 1; i <= 30; i++) membres.push(await entrer(salonNumero(i), venantDe(i % 2 ? "192.0.2.1" : "::ffff:c000:201")));
+  for (let i = 1; i <= 90; i++) membres.push(await entrer(salonNumero(i), venantDe(i % 2 ? "192.0.2.1" : "::ffff:c000:201")));
   assert.equal(await statutRefus(`/salon/${salonNumero(99)}`, venantDe("192.0.2.1")), 429);
   membres.push(await entrer(salonNumero(99), venantDe("192.0.2.2")));
   membres.forEach((m) => m.terminate());
@@ -154,7 +154,7 @@ test("un /64 IPv6 compte comme une seule adresse, quelle que soit son écriture"
 
 test("un /48 IPv6 ne peut pas prendre toutes les places", async () => {
   const membres = [];
-  for (let i = 0; i < 200; i++) membres.push(await entrer(salonNumero(i), venantDe(`2001:db8:5:${Math.floor(i / 30)}::1`)));
+  for (let i = 0; i < 600; i++) membres.push(await entrer(salonNumero(i), venantDe(`2001:db8:5:${Math.floor(i / 90)}::1`)));
   assert.equal(await statutRefus(`/salon/${salonNumero(999)}`, venantDe("2001:db8:5:ffff::1")), 429);
   membres.push(await entrer(salonNumero(999), venantDe("2001:db8:6::1")));
   membres.forEach((m) => m.terminate());
@@ -163,9 +163,9 @@ test("un /48 IPv6 ne peut pas prendre toutes les places", async () => {
 test("se reconnecter sans cesse finit par être refusé, sans gêner les autres", async () => {
   const pirate = venantDe("203.0.113.77");
   const statuts = [];
-  for (let n = 0; n < 75; n++) statuts.push(await statutRefus(`/salon/${salonNumero(900)}`, pirate));
+  for (let n = 0; n < 210; n++) statuts.push(await statutRefus(`/salon/${salonNumero(900)}`, pirate));
   const admises = statuts.filter((statut) => statut === 101).length;
-  assert.ok(admises >= 55 && admises <= 66, `${admises} connexions admises sur 75`);
+  assert.ok(admises >= 175 && admises <= 205, `${admises} connexions admises sur 210`);
   assert.equal(statuts.at(-1), 429);
   assert.equal(await statutRefus(`/salon/${salonNumero(901)}`, venantDe("203.0.113.78")), 101);
   await pause(700);
@@ -219,6 +219,72 @@ test("un membre qui ne lit plus est déconnecté, même si seules des annonces l
   // Une adresse par passage : une seule serait vite refusée.
   for (let i = 0; i < 1100; i++) (await entrer(salonNumero(3), venantDe(`10.9.${i >> 8}.${i & 255}`))).terminate();
   assert.ok(await jusqua(() => sourd.readyState === WebSocket.CLOSED));
+});
+
+test("quand la mémoire est pleine, les plus en retard partent et les autres restent", async () => {
+  const plein = await demarrer({ attenteMax: 2 * 1024 * 1024 });
+  const adresse = `ws://127.0.0.1:${plein.http.address().port}/salon/`;
+  const ouvrir = async (salon) => {
+    const prise = new WebSocket(adresse + salonNumero(salon));
+    prise.on("error", () => {});
+    const [bienvenue] = await once(prise, "message");
+    return Object.assign(prise, { presents: JSON.parse(bienvenue).presents });
+  };
+  const couples = [];
+  for (let salon = 0; salon < 8; salon++) {
+    const lecteur = await ouvrir(salon);
+    const ecrivain = await ouvrir(salon);
+    lecteur.pause();
+    couples.push({ lecteur, ecrivain, id: Buffer.from(ecrivain.presents[0], "hex") });
+  }
+  const sain = await ouvrir(99);
+  const ami = await ouvrir(99);
+  let recus = 0;
+  sain.on("message", (_, binaire) => (recus += binaire));
+  let pire = 0;
+  for (let tour = 0; tour < 60; tour++) {
+    for (const { ecrivain, id } of couples) ecrivain.send(Buffer.concat([id, randomBytes(39 * 1024)]));
+    ami.send(Buffer.concat([Buffer.from(ami.presents[0], "hex"), randomBytes(1000)]));
+    await pause(15);
+    pire = Math.max(pire, plein.attente);
+  }
+  const complet = (salon) => plein.salons.get(salonNumero(salon)).size === 2;
+  const lu = await jusqua(() => recus === 60 && complet(99));
+  const coupes = couples.filter((_, salon) => !complet(salon)).length;
+  for (const prise of [sain, ami, ...couples.map(({ ecrivain }) => ecrivain)]) prise.terminate();
+  const oublie = await jusqua(() => plein.attente === 0);
+  await plein.fermer();
+  assert.ok(pire > 1024 * 1024 && pire < 3 * 1024 * 1024, `${pire} octets en attente au pire`);
+  assert.ok(lu, `${recus} messages reçus par celui qui lit`);
+  assert.ok(coupes > 0, "personne n'est parti");
+  assert.ok(oublie, "le compte ne revient pas à zéro");
+});
+
+test("un message envoyé en miettes est coupé, une trame ordinaire découpée par le réseau passe", async () => {
+  const [a, b] = [await entrer(salonNumero(5), venantDe("203.0.113.92")), await entrer(salonNumero(5), venantDe("203.0.113.93"))];
+  const [idB] = b.presents.length ? [Buffer.from((await a.suivant()).id, "hex")] : [];
+  a.send(idB, { fin: false });
+  for (let i = 0; i < 8; i++) a.send(Buffer.alloc(1), { fin: i === 7 });
+  assert.ok(await jusqua(() => a.readyState === WebSocket.CLOSED), "des fragments sans fin");
+
+  const lent = await entrer(salonNumero(5), venantDe("203.0.113.94"));
+  lent._socket.setNoDelay(true);
+  lent._socket.write(Buffer.from([0x82, 0xfe, 0x9c, 0x40, 0, 0, 0, 0]));
+  for (let i = 0; i < 1000 && lent.readyState === WebSocket.OPEN; i++) {
+    lent._socket.write(Buffer.alloc(1));
+    await pause(1);
+  }
+  assert.ok(await jusqua(() => lent.readyState === WebSocket.CLOSED), "une trame octet par octet");
+
+  const normal = await entrer(salonNumero(5), venantDe("203.0.113.95"));
+  const trame = Buffer.concat([Buffer.from([0x82, 0xfe, 0x9c, 0x40, 0, 0, 0, 0]), idB, randomBytes(40_000 - 8)]);
+  normal._socket.setNoDelay(true);
+  for (let debut = 0; debut < trame.length; debut += 1200) {
+    normal._socket.write(trame.subarray(debut, debut + 1200));
+    await pause(1);
+  }
+  assert.ok(await jusqua(() => b.file.some((recu) => Buffer.isBuffer(recu) && recu.subarray(8).equals(trame.subarray(16)))));
+  for (const prise of [normal, b]) prise.close();
 });
 
 test("une requête jamais finie est coupée", async () => {

@@ -10,10 +10,14 @@ import { WebSocketServer } from "ws";
 const CHEMIN_SALON = /^\/salon\/([0-9a-f]{64})$/;
 const TAILLE_ID = 8;
 const TAILLE_MAX_TRAME = 40 * 1024;
+// L'appli envoie chaque trame d'un seul tenant. Sans ces bornes, des miettes de quelques octets remplissaient la mémoire sans être comptées.
+const FRAGMENTS_MAX = 4;
+const MIETTES_MAX = 256;
 const MEMBRES_MAX = 12;
-const CONNEXIONS_MAX = 2000;
-const CONNEXIONS_MAX_PAR_IP = 30;
-const CONNEXIONS_MAX_PAR_RESEAU = 200;
+const CONNEXIONS_MAX = 4000;
+// Une connexion par discussion, et l'appli en garde 30 au plus : de quoi loger trois personnes derrière la même box.
+const CONNEXIONS_MAX_PAR_IP = 90;
+const CONNEXIONS_MAX_PAR_RESEAU = 600;
 // Nouvelles connexions : une rafale de deux fois la limite, puis de quoi la refaire en 30 s.
 const RAFALE = 2;
 const DELAI_RECHARGE_S = 30;
@@ -21,6 +25,9 @@ const TRAMES_PAR_SECONDE = 40;
 const RESERVE_TRAMES = 200;
 const RETARD_MAX_OCTETS = 1024 * 1024;
 const RETARD_MAX_TRAMES = 2000;
+// Tous ensemble, des membres qui ne lisent plus rempliraient la mémoire : au-delà, seuls les moins en retard restent.
+const ATTENTE_MAX_OCTETS = 128 * 1024 * 1024;
+const RETARD_MAX_SATURE_OCTETS = 64 * 1024;
 const INTERVALLE_PING_MS = 25_000;
 const DELAI_REQUETE_MS = 10_000;
 const DELAI_FERMETURE_MS = 2000;
@@ -46,9 +53,11 @@ export function creerRelais({
   intervallePing = INTERVALLE_PING_MS,
   delaiRequete = DELAI_REQUETE_MS,
   delaiFermeture = DELAI_FERMETURE_MS,
+  attenteMax = ATTENTE_MAX_OCTETS,
 } = {}) {
   const salons = new Map();
   const reseaux = new Map();
+  let attente = 0;
 
   // Node laisse 60 s pour finir les en-têtes, et ces prises ne sont pas encore comptées dans CONNEXIONS_MAX.
   const delais = { headersTimeout: delaiRequete, requestTimeout: delaiRequete, connectionsCheckingInterval: delaiRequete / 2 };
@@ -57,7 +66,14 @@ export function creerRelais({
     reponse.writeHead(vivant ? 200 : 404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
     reponse.end(vivant ? "ok" : "");
   });
-  const ws = new WebSocketServer({ noServer: true, maxPayload: TAILLE_MAX_TRAME, perMessageDeflate: false, closeTimeout: delaiFermeture });
+  const ws = new WebSocketServer({
+    noServer: true,
+    maxPayload: TAILLE_MAX_TRAME,
+    maxFragments: FRAGMENTS_MAX,
+    maxBufferedChunks: MIETTES_MAX,
+    perMessageDeflate: false,
+    closeTimeout: delaiFermeture,
+  });
 
   // Traefik ajoute l'adresse réelle en dernier : les précédentes viennent du client et peuvent mentir.
   const adresseDe = (requete) =>
@@ -81,9 +97,14 @@ export function creerRelais({
 
   // Les petites trames coûtent bien plus de mémoire que leurs octets : on les compte aussi.
   function envoyer(prise, donnees) {
-    if (prise.bufferedAmount > RETARD_MAX_OCTETS || prise.enAttente >= RETARD_MAX_TRAMES) return prise.terminate();
+    const retardMax = attente > attenteMax ? RETARD_MAX_SATURE_OCTETS : RETARD_MAX_OCTETS;
+    if (prise.bufferedAmount > retardMax || prise.enAttente >= RETARD_MAX_TRAMES) return prise.terminate();
     prise.enAttente++;
-    prise.send(donnees, () => prise.enAttente--);
+    attente += donnees.length;
+    prise.send(donnees, () => {
+      prise.enAttente--;
+      attente -= donnees.length;
+    });
   }
 
   http.on("upgrade", (requete, socket, tete) => {
@@ -177,6 +198,9 @@ export function creerRelais({
     http,
     salons,
     reseaux,
+    get attente() {
+      return attente;
+    },
     fermer() {
       clearInterval(battement);
       for (const client of ws.clients) client.terminate();
