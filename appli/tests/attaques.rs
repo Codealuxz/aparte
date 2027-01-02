@@ -303,6 +303,7 @@ fn un_bavard_est_ignore_sans_couper_la_victime() {
     let (relais, secret) = (Relais::lancer(18803), [11; 32]);
     let (victime, _) = entrer(&relais.1, "Victime", secret);
     connecte(&victime);
+    let debut = Instant::now();
     let mut pirates: Vec<_> = (0..3)
         .map(|n| {
             let mut pirate = Pirate::entrer(&relais.1, secret, &contenu("Pirate").cle_privee);
@@ -319,7 +320,9 @@ fn un_bavard_est_ignore_sans_couper_la_victime() {
     std::thread::sleep(Duration::from_millis(500));
     let recus: Vec<_> = victime.evenements.try_iter().collect();
     let messages = recus.iter().filter(|e| matches!(e, Evenement::Message { .. })).count();
-    assert!((30..=120).contains(&messages), "{messages} messages acceptés sur 450");
+    // Une machine lente étale l'envoi : chaque pirate a droit à 20 messages d'un coup, puis 3 par seconde.
+    let permis = 3 * (20 + (3.0 * debut.elapsed().as_secs_f32()).ceil() as usize);
+    assert!((30..=permis).contains(&messages), "{messages} messages acceptés sur 450, {permis} permis");
     assert_eq!(recus.iter().filter(|e| matches!(e, Evenement::TropBavard { .. })).count(), 3);
     assert!(!recus.iter().any(|e| matches!(e, Evenement::Lien(_))), "la victime a été coupée");
 }
