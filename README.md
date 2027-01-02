@@ -19,13 +19,15 @@ Tu branches la clé, tu tapes ton code, tu parles. Rien à installer, pas de com
 
 ## Utiliser
 
-Télécharge `aparte-cle` dans le dernier passage réussi de l'[action Compiler](https://github.com/Codealuxz/aparte/actions/workflows/compiler.yml) (il faut un compte GitHub), ou [compile-la toi-même](#compiler). Copie ensuite le contenu du dossier `APARTE` sur une clé au format exFAT.
+Télécharge [`aparte-cle.zip`](https://github.com/Codealuxz/aparte/releases/latest/download/aparte-cle.zip) dans la [dernière version](https://github.com/Codealuxz/aparte/releases/latest), ou [compile-la toi-même](#compiler). Décompresse-le, puis copie le contenu du dossier `APARTE` sur une clé au format exFAT.
 
 | Système | Lancer |
 |---|---|
 | Mac | `aparte.app` |
 | Windows | `aparte.exe` |
 | Linux | `sh aparte-linux.sh` |
+
+L'appli n'est pas signée par un éditeur reconnu, donc le système la bloque au premier lancement. Sur Mac, va dans Réglages Système, Confidentialité et sécurité, puis « Ouvrir quand même ». Sur Windows, clique sur « Informations complémentaires », puis « Exécuter quand même ».
 
 1. **Prépare ta clé.** Au premier lancement, choisis un pseudo et un code. Le code ne se récupère pas.
 2. **Invite quelqu'un.** Clique sur « Inviter » et donne le texte en main propre ou par Signal : celui qui l'a peut entrer dans le salon.
