@@ -155,7 +155,7 @@ pub mod icone {
         alerte => "alert-circle.svg",
         fermer => "x.svg",
         bruler => "flame.svg",
-        verifie => "badge-check.svg",
+        verifie => "check-circle.svg",
         image => "image.svg",
         dossier => "folder.svg",
         retour => "arrow-left.svg",
@@ -186,11 +186,27 @@ pub mod icone {
         disque => "save.svg",
         appareil => "camera.svg",
         lire => "play.svg",
+        maison => "home.svg",
     }
 }
 
+/// Dans un bouton, un onglet ou une ligne de menu.
+pub const ICONE: f32 = 24.0;
+/// Au milieu d'une ligne de texte.
+pub const PETITE_ICONE: f32 = 13.0;
+
+/// Les icônes sont dessinées sur une grille de 24 cases, avec des traits de deux cases : en gardant un multiple de 12 pixels,
+/// chaque trait couvre un nombre entier de pixels et reste net à toutes les échelles d'affichage.
+pub fn cote_icone(ctx: &egui::Context, voulu: f32) -> f32 {
+    const PAS: f32 = 12.0;
+    let echelle = ctx.pixels_per_point();
+    (voulu * echelle / PAS).round().max(1.0) * PAS / echelle
+}
+
 pub fn peindre_icone(ui: &Ui, source: ImageSource<'static>, centre: Pos2, taille: f32, couleur: Color32) {
-    Image::new(source).tint(couleur).paint_at(ui, Rect::from_center_size(centre, Vec2::splat(taille)));
+    let taille = Vec2::splat(cote_icone(ui.ctx(), taille));
+    let coin = (centre - taille / 2.0).round_to_pixels(ui.pixels_per_point());
+    Image::new(source).tint(couleur).paint_at(ui, Rect::from_min_size(coin, taille));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -202,11 +218,14 @@ pub enum Genre {
 
 pub struct Bouton<'a> {
     libelle: &'a str,
+    dit: &'a str,
+    fond: Color32,
     icone: Option<ImageSource<'static>>,
     genre: Genre,
     icone_seule: bool,
     encadre: bool,
     large: bool,
+    largeur_min: f32,
     feu: bool,
     retourne: bool,
     actif: bool,
@@ -214,12 +233,22 @@ pub struct Bouton<'a> {
 
 impl<'a> Bouton<'a> {
     pub fn new(libelle: &'a str, genre: Genre) -> Self {
-        Self { libelle, icone: None, genre, icone_seule: false, encadre: false, large: false, feu: false, retourne: false, actif: true }
+        Self { libelle, dit: libelle, fond: NOIR, icone: None, genre, icone_seule: false, encadre: false, large: false, largeur_min: 0.0, feu: false, retourne: false, actif: true }
     }
     /// Seulement l'icône, le libellé passe en bulle d'aide. Pour les petites fenêtres.
     pub fn icone_seule(mut self, icone: ImageSource<'static>) -> Self {
         self.icone = Some(icone);
         self.icone_seule = true;
+        self
+    }
+    /// Ce que lit un lecteur d'écran, quand le libellé seul ne dit pas de qui on parle.
+    pub fn dit(mut self, dit: &'a str) -> Self {
+        self.dit = dit;
+        self
+    }
+    /// Posé sur une ligne éclairée, il en prend la couleur.
+    pub fn sur(mut self, fond: Color32) -> Self {
+        self.fond = fond;
         self
     }
     /// Une icône devant le libellé.
@@ -230,6 +259,11 @@ impl<'a> Bouton<'a> {
     /// Toute la largeur de sa colonne.
     pub fn large(mut self) -> Self {
         self.large = true;
+        self
+    }
+    /// Pour que rien ne bouge autour quand le libellé change.
+    pub fn au_moins(mut self, largeur: f32) -> Self {
+        self.largeur_min = largeur;
         self
     }
     /// Contour visible au repos, pour un bouton isolé au milieu d'un texte.
@@ -254,21 +288,20 @@ impl<'a> Bouton<'a> {
 
     /// Au survol, une sélection glisse de gauche à droite et inverse les couleurs, comme un texte sélectionné.
     pub fn montrer(self, ui: &mut Ui) -> Response {
-        const ICONE: f32 = 18.0;
         const ECART: f32 = 8.0;
         let plein = self.genre == Genre::Principal || self.encadre;
-        let cote = pixels_entiers(ui.ctx(), ICONE);
+        let cote = cote_icone(ui.ctx(), ICONE);
         let devant = if self.icone.is_some() && !self.icone_seule { cote + ECART } else { 0.0 };
         let hauteur = if plein { 40.0 } else { 34.0 };
         let galley = ui.painter().layout_no_wrap(self.libelle.to_owned(), if self.genre == Genre::Principal { gras(14.0) } else { mono(14.0) }, BLANC);
         let largeur = match (self.icone_seule, self.large) {
             (true, _) => hauteur,
             (_, true) => ui.available_width(),
-            _ => galley.size().x + devant + if plein { 36.0 } else { 20.0 },
+            _ => (galley.size().x + devant + if plein { 36.0 } else { 20.0 }).max(self.largeur_min),
         };
         let sens = if self.actif { Sense::click() } else { Sense::hover() };
         let (place, reponse) = reserver(ui, vec2(largeur, hauteur), sens);
-        reponse.widget_info(|| WidgetInfo::labeled(Role::Button, self.actif, self.libelle));
+        reponse.widget_info(|| WidgetInfo::labeled(Role::Button, self.actif, self.dit));
 
         let survol = adoucir(ui.ctx().animate_bool(reponse.id.with("survol"), self.actif && (reponse.hovered() || reponse.has_focus())));
         let appui = ui.ctx().animate_bool_responsive(reponse.id.with("appui"), reponse.is_pointer_button_down_on());
@@ -277,7 +310,7 @@ impl<'a> Bouton<'a> {
         let (repos, actif) = match self.genre {
             _ if !self.actif => ((NOIR, GRIS, if plein { TRAIT } else { NOIR }), (NOIR, GRIS, NOIR)),
             Genre::Principal => ((BLANC, NOIR, BLANC), (NOIR, BLANC, BLANC)),
-            Genre::Discret => ((NOIR, BLANC, if plein { GRIS } else { NOIR }), (BLANC, NOIR, BLANC)),
+            Genre::Discret => ((self.fond, BLANC, if plein { GRIS } else { self.fond }), (BLANC, NOIR, BLANC)),
             Genre::Danger => ((NOIR, ROUGE, if plein { ROUGE } else { NOIR }), (ROUGE, NOIR, ROUGE)),
         };
         let contenu = |ui: &Ui, encre: Color32| match (&self.icone, self.icone_seule) {
@@ -311,7 +344,7 @@ impl<'a> Bouton<'a> {
         if reponse.has_focus() {
             cerner(ui, place);
         }
-        let reponse = if self.icone_seule { reponse.on_hover_text(self.libelle) } else { reponse };
+        let reponse = if self.icone_seule { reponse.on_hover_text(self.dit) } else { reponse };
         if self.actif { reponse.on_hover_cursor(CursorIcon::PointingHand) } else { reponse }
     }
 }
@@ -319,6 +352,8 @@ impl<'a> Bouton<'a> {
 /// Champ des réglages : libellé au-dessus, et un trait que le curseur éclaire.
 pub struct Champ<'a> {
     pub libelle: &'a str,
+    /// Ce qui s'affiche tant que le champ est vide.
+    pub indication: &'a str,
     pub secret: bool,
     pub lignes: usize,
     pub max: usize,
@@ -326,7 +361,7 @@ pub struct Champ<'a> {
 
 impl Default for Champ<'_> {
     fn default() -> Self {
-        Self { libelle: "", secret: false, lignes: 1, max: 128 }
+        Self { libelle: "", indication: "", secret: false, lignes: 1, max: 128 }
     }
 }
 
@@ -339,6 +374,7 @@ impl Champ<'_> {
             let sortie = champ
                 .password(self.secret)
                 .char_limit(self.max)
+                .hint_text(egui::RichText::new(self.indication).font(mono(if self.lignes > 1 { 13.0 } else { 15.0 })).color(Color32::from_gray(0x6F)))
                 .font(mono(if self.lignes > 1 { 13.0 } else { 15.0 }))
                 .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 7)))
                 .desired_width(ui.available_width())
@@ -383,42 +419,6 @@ pub fn interrupteur(ui: &Ui, place: Pos2, t: f32, cible: bool) -> Rect {
     rail
 }
 
-/// Deux choix exclusifs côte à côte. La sélection blanche glisse de l'un à l'autre.
-pub fn alternative(ui: &mut Ui, choix: [&str; 2], actif: &mut usize) -> Response {
-    const HAUTEUR: f32 = 34.0;
-    let id = ui.scope_id().with(choix);
-    let galleys = choix.map(|libelle| ui.painter().layout_no_wrap(libelle.to_owned(), mono(14.0), BLANC));
-    let case = pixels_entiers(ui.ctx(), (galleys[0].size().x.max(galleys[1].size().x) + 28.0).min(ui.available_width() / 2.0));
-    let (rect, _) = reserver(ui, vec2(case * 2.0, HAUTEUR), Sense::hover());
-    let zone = |i: usize| Rect::from_min_size(rect.min + vec2(case * i as f32, 0.0), vec2(case, rect.height()));
-    let reponses = [0, 1].map(|i| {
-        let reponse = ui.interact(zone(i), id.with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        if reponse.clicked() {
-            *actif = i;
-        }
-        reponse.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, *actif == i, choix[i]));
-        reponse
-    });
-    let x = ui.ctx().animate_value_with_time(id, case * *actif as f32, ui.style().animation_time);
-    let selection = Rect::from_min_size(rect.min + vec2(x, 0.0), vec2(case, rect.height()));
-    ui.painter().rect_stroke(rect, 0.0, trait_net(ui.ctx(), TRAIT), StrokeKind::Inside);
-    for (clip, fond, encre) in [(rect, None, GRIS), (selection, Some(BLANC), NOIR)] {
-        let peintre = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
-        if let Some(fond) = fond {
-            peintre.rect_filled(selection, 0.0, fond);
-        }
-        for (i, galley) in galleys.iter().enumerate() {
-            let couleur = if fond.is_none() && reponses[i].hovered() { BLANC } else { encre };
-            peintre.galley_with_override_text_color(centrer(ui, zone(i), galley.size()).min, galley.clone(), couleur);
-        }
-    }
-    if reponses.iter().any(Response::has_focus) {
-        cerner(ui, rect);
-    }
-    let [gauche, droite] = reponses;
-    gauche | droite
-}
-
 pub fn titre(ui: &mut Ui, libelle: &str, taille: f32) {
     ui.label(egui::RichText::new(libelle).font(gras(taille)).line_height(Some(taille * 1.25)));
 }
@@ -432,13 +432,17 @@ pub fn composer_texte(ui: &Ui, contenu: &str, couleur: Color32, largeur: f32) ->
 }
 
 pub fn paragraphe(ui: &mut Ui, contenu: &str, couleur: Color32) {
-    ui.label(egui::RichText::new(contenu).font(mono(14.0)).line_height(Some(21.0)).color(couleur));
+    ecrire_texte(ui, contenu, 14.0, 21.0, couleur);
+}
+
+pub fn ecrire_texte(ui: &mut Ui, contenu: &str, taille: f32, interligne: f32, couleur: Color32) {
+    ui.label(egui::RichText::new(contenu).font(mono(taille)).line_height(Some(interligne)).color(couleur));
 }
 
 pub fn avertissement(ui: &mut Ui, contenu: &str, couleur: Color32) {
     ui.horizontal_top(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::hover());
-        peindre_icone(ui, icone::alerte(), rect.center(), 18.0, couleur);
+        let (rect, _) = ui.allocate_exact_size(vec2(ICONE, 20.0), Sense::hover());
+        peindre_icone(ui, icone::alerte(), rect.center(), ICONE, couleur);
         ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
             ui.label(egui::RichText::new(contenu).font(mono(13.5)).line_height(Some(20.0)).color(couleur));
         });

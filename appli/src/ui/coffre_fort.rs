@@ -72,15 +72,24 @@ enum Etape {
 enum Action {
     Lister,
     Deposer,
+    /// Passer à la clé d'aujourd'hui les fichiers d'avant la 1.4.
+    Convertir,
     Ressortir,
     Supprimer,
     Voir,
+}
+
+impl Action {
+    fn est_un_transfert(self) -> bool {
+        matches!(self, Self::Deposer | Self::Convertir | Self::Ressortir)
+    }
 }
 
 enum Retour {
     Liste(Result<Inventaire, Erreur>),
     Commence(String),
     Depose(Result<Fichier, Erreur>),
+    Converti { faits: usize, echecs: Vec<String> },
     Ressorti(Result<PathBuf, Erreur>),
     Supprime([u8; 16], Result<(), Erreur>),
     Image(Result<ColorImage, String>),
@@ -122,6 +131,9 @@ pub struct CoffreFort {
     tache: Option<Tache>,
     /// Déposés pendant qu'autre chose tournait : ils partent juste après.
     a_deposer: Vec<PathBuf>,
+    a_convertir: Vec<Fichier>,
+    /// Tout est chiffré avec la clé d'aujourd'hui.
+    a_jour: bool,
     bilan: Bilan,
     note: Note,
     image: Option<Vue>,
@@ -143,6 +155,8 @@ impl CoffreFort {
             etape: Etape::Liste,
             tache: None,
             a_deposer: Vec::new(),
+            a_convertir: Vec::new(),
+            a_jour: false,
             bilan: Bilan::default(),
             note: Note::default(),
             image: None,
@@ -159,8 +173,12 @@ impl CoffreFort {
 
     /// La part déjà faite du transfert en cours, pour la dire aussi depuis les autres onglets.
     pub fn transfert(&self) -> Option<f32> {
-        let tache = self.tache.as_ref().filter(|t| matches!(t.action, Action::Deposer | Action::Ressortir))?;
+        let tache = self.tache.as_ref().filter(|t| t.action.est_un_transfert())?;
         Some(tache.avance())
+    }
+
+    pub fn est_a_jour(&self) -> bool {
+        self.a_jour
     }
 
     /// La page n'est plus à l'écran. Renvoie vrai s'il faut la garder : un transfert continue, ou son résultat n'a pas été lu.
@@ -202,8 +220,11 @@ impl CoffreFort {
     }
 
     fn enchainer(&mut self, ctx: &egui::Context) {
-        if self.tache.is_some() || self.a_deposer.is_empty() {
+        if self.tache.is_some() {
             return;
+        }
+        if self.a_deposer.is_empty() {
+            return self.convertir(ctx);
         }
         let chemins = std::mem::take(&mut self.a_deposer);
         self.lancer(ctx, Action::Deposer, chemins.len(), move |reserve, suivi, dire| {
@@ -215,6 +236,28 @@ impl CoffreFort {
                     break;
                 }
             }
+        });
+    }
+
+    fn convertir(&mut self, ctx: &egui::Context) {
+        let anciens = std::mem::take(&mut self.a_convertir);
+        if anciens.is_empty() {
+            return;
+        }
+        self.lancer(ctx, Action::Convertir, anciens.len(), move |reserve, suivi, dire| {
+            suivi.prevoir(anciens.iter().map(|fichier| fichier.taille).sum());
+            let (mut faits, mut echecs) = (0, Vec::new());
+            for fichier in &anciens {
+                dire(Retour::Commence(fichier.nom.to_string()));
+                match reserve.convertir_vignette(&fichier.id).and_then(|()| reserve.convertir(&fichier.id, suivi)) {
+                    Ok(()) => faits += 1,
+                    Err(Erreur::Annule) => return,
+                    // La liste montre déjà les fichiers abîmés, et il n'y a plus rien à sauver d'un fichier parti.
+                    Err(Erreur::Abime | Erreur::Introuvable) => {}
+                    Err(erreur) => echecs.push(format!("{}: {erreur}", fichier.nom.as_str())),
+                }
+            }
+            dire(Retour::Converti { faits, echecs });
         });
     }
 
@@ -247,7 +290,15 @@ impl CoffreFort {
                 }
                 Ok(Retour::Depose(Err(Erreur::Annule)) | Retour::Ressorti(Err(Erreur::Annule))) => {}
                 Ok(Retour::Depose(Err(erreur))) => self.bilan.echecs.push(format!("{}: {erreur}", tache.nom.as_str())),
-                Ok(Retour::Liste(Ok(inventaire))) => (self.fichiers, self.illisibles) = (inventaire.fichiers, inventaire.illisibles),
+                Ok(Retour::Liste(Ok(inventaire))) => {
+                    self.a_jour = inventaire.anciens.is_empty();
+                    self.a_convertir = inventaire.anciens;
+                    (self.fichiers, self.illisibles) = (inventaire.fichiers, inventaire.illisibles);
+                }
+                Ok(Retour::Converti { faits, echecs }) => {
+                    self.a_jour = echecs.is_empty();
+                    self.note = Bilan { deposes: faits, echecs }.conclure_conversion();
+                }
                 Ok(Retour::Ressorti(Ok(chemin))) => {
                     let dossier = chemin.parent().map(nom_de).unwrap_or_default();
                     self.note.texte = format!("Saved as {} in {dossier}. That copy is not encrypted.", nom_de(&chemin));
@@ -284,6 +335,7 @@ impl CoffreFort {
 
     fn annuler(&mut self) {
         self.a_deposer.clear();
+        self.a_convertir.clear();
         if let Some(tache) = &self.tache {
             tache.suivi.annuler();
         }
@@ -322,7 +374,7 @@ impl CoffreFort {
         let utiles: Vec<usize> = (0..FILTRES.len()).filter(|rang| *rang == 0 || *rang == self.filtre || comptes[*rang] > 0).collect();
         let liste: Vec<_> = utiles.iter().map(|rang| {
             let (sorte, nom, _) = FILTRES[*rang];
-            Onglet { nom: nom.into(), icone: Some(icone_de(sorte)), attend: (0, 0), droite: comptes[*rang].to_string() }
+            Onglet { nom: nom.into(), icone: Some(icone_de(sorte)), droite: comptes[*rang].to_string(), ..Default::default() }
         }).collect();
         let ouverte = utiles.iter().position(|rang| *rang == self.filtre).unwrap_or(0);
         if let Some(choisi) = cadre::rangee(ui, "filtres", &liste, ouverte) {
@@ -380,7 +432,7 @@ impl CoffreFort {
 
     /// Le transfert en cours et les nouvelles du dernier, en bas : la grille ne saute pas quand ils arrivent.
     fn pied(&mut self, ui: &mut Ui, part: f32) {
-        let transfert = self.tache.as_ref().is_some_and(|t| matches!(t.action, Action::Deposer | Action::Ressortir) && t.debut.elapsed() >= DELAI_AVANCEMENT);
+        let transfert = self.tache.as_ref().is_some_and(|t| t.action.est_un_transfert() && t.debut.elapsed() >= DELAI_AVANCEMENT);
         if !transfert && self.note.est_vide() && self.illisibles == 0 {
             return;
         }
@@ -438,7 +490,7 @@ impl CoffreFort {
             let choisis: Vec<usize> = (0..self.fichiers.len()).filter(|rang| sorte.is_none() || sorte == Some(Sorte::de(&self.fichiers[*rang].nom))).collect();
             if choisis.is_empty() && !lecture && self.transfert().is_none() {
                 let centre = ui.max_rect().center();
-                peindre_icone(ui, icone_de(sorte), centre - vec2(0.0, 30.0), 34.0, TRAIT);
+                peindre_icone(ui, icone_de(sorte), centre - vec2(0.0, 36.0), 2.0 * ICONE, TRAIT);
                 let texte = ui.painter().text(centre + vec2(0.0, 14.0), Align2::CENTER_CENTER, format!("No {genre} in the vault yet"), mono(14.0), GRIS);
                 ui.interact(texte, ui.scope_id().with("rien"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("No {genre} in the vault yet")));
                 return;
@@ -633,7 +685,7 @@ impl CoffreFort {
         if loupe.on_hover_cursor(CursorIcon::ZoomIn).clicked() && self.tache.is_none() {
             self.note = Note::default();
             self.lancer(ui.ctx(), Action::Voir, 1, move |reserve, suivi, dire| {
-                dire(Retour::Image(reserve.lire(&id, TAILLE_MAX_SOURCE, suivi).map_err(|e| e.to_string()).and_then(|octets| apercu(&octets))));
+                dire(Retour::Image(reserve.lire(&id, TAILLE_MAX_SOURCE, suivi).map_err(|e| e.to_string()).and_then(|octets| apercu(&octets, &|| suivi.est_annule()))));
             });
         }
     }
@@ -670,7 +722,7 @@ impl CoffreFort {
             if !pret {
                 ui.ctx().request_repaint_after(DELAI_CONFIRMATION - depuis.elapsed());
             }
-            let supprimer = Bouton::new("Delete for good", Genre::Danger).avec(icone::supprimer()).encadre().actif(libre && pret);
+            let supprimer = Bouton::new("Delete for good", Genre::Danger).encadre().actif(libre && pret);
             let [garder, supprimer] = deux_boutons(ui, etroit, [Some(Bouton::new("Keep it", Genre::Principal)), Some(supprimer)]);
             if !pret {
                 // La question allonge la fiche : en petit, sa réponse serait hors de l'écran.
@@ -696,7 +748,11 @@ impl CoffreFort {
 
     fn avancement(&mut self, ui: &mut Ui, part: f32) {
         let Some(tache) = &self.tache else { return };
-        let verbe = if tache.action == Action::Deposer { "Encrypting" } else { "Saving" };
+        let verbe = match tache.action {
+            Action::Deposer => "Encrypting",
+            Action::Convertir => "Upgrading encryption",
+            _ => "Saving",
+        };
         let (fait, total) = tache.suivi.avancement();
         let rang = if tache.nombre > 1 { format!(" {} of {}", tache.rang, tache.nombre) } else { String::new() };
         let annule = tache.suivi.est_annule();
@@ -747,8 +803,21 @@ impl Bilan {
             (n, _) => format!("{n} files encrypted. The originals are still where they were, not encrypted. Deleting them is up to you."),
         };
         let texte = if annule && self.deposes > 0 { format!("Cancelled. {texte}") } else { texte };
-        let caches = self.echecs.len().saturating_sub(ECHECS_MONTRES);
-        let mut echecs: Vec<_> = self.echecs.into_iter().take(ECHECS_MONTRES).collect();
+        Self::noter(texte, self.echecs)
+    }
+
+    fn conclure_conversion(self) -> Note {
+        let texte = match self.deposes {
+            0 => String::new(),
+            1 => "1 file re-encrypted with the new vault key.".to_owned(),
+            n => format!("{n} files re-encrypted with the new vault key."),
+        };
+        Self::noter(texte, self.echecs)
+    }
+
+    fn noter(texte: String, echecs: Vec<String>) -> Note {
+        let caches = echecs.len().saturating_sub(ECHECS_MONTRES);
+        let mut echecs: Vec<_> = echecs.into_iter().take(ECHECS_MONTRES).collect();
         if caches > 0 {
             echecs.push(if caches == 1 { "1 more file was refused.".to_owned() } else { format!("{caches} more files were refused.") });
         }
@@ -769,8 +838,8 @@ impl Note {
         }
         for echec in &self.echecs {
             ui.horizontal_top(|ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
-                peindre_icone(ui, icone::alerte(), rect.center(), 18.0, ROUGE);
+                let (rect, _) = ui.allocate_exact_size(vec2(ICONE, 22.0), Sense::hover());
+                peindre_icone(ui, icone::alerte(), rect.center(), ICONE, ROUGE);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     let galley = composer_texte(ui, echec, ROUGE, ui.available_width());
                     texte_discret(ui, galley, echec, ROUGE, part, &[]);
@@ -943,7 +1012,7 @@ fn peindre_en_cours(ui: &Ui, place: Rect, dessin: Rect, avance: f32, nom: &str, 
 #[allow(clippy::too_many_arguments, reason = "deux lignes de texte et leur icône")]
 fn legender(ui: &Ui, place: Rect, dessin: Rect, source: egui::ImageSource<'static>, nom: &str, sous: &str, (couleur, chiffre): (Color32, &[u8]), part: f32) {
     let haut = dessin.bottom() + 16.0;
-    peindre_icone(ui, source, pos2(place.left() + 8.0, haut), 15.0, if couleur == ROUGE { ROUGE } else { GRIS });
+    peindre_icone(ui, source, pos2(place.left() + PETITE_ICONE / 2.0, haut), PETITE_ICONE, if couleur == ROUGE { ROUGE } else { GRIS });
     let galley = ligne_coupee(ui, nom, mono(13.0), couleur, place.width() - 22.0);
     peindre_message(ui.painter(), pos2(place.left() + 22.0, haut - galley.size().y / 2.0), &galley, chiffre, part, couleur, GRIS);
     ecrire_ligne(ui, pos2(place.left(), place.bottom()), Align2::LEFT_BOTTOM, sous, mono(12.0), if couleur == ROUGE { ROUGE } else { GRIS }, place.width());

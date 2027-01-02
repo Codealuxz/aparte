@@ -21,7 +21,7 @@ const NOM: [&[u8; 35]; 9] = [
 const COLONNES: usize = 35;
 const RANGEES: usize = 9;
 const MARGE: usize = 3;
-const IMAGES_PAR_SECONDE: f32 = 24.0;
+pub const IMAGES_PAR_SECONDE: f32 = 24.0;
 const DUREE_ONDE: f32 = 1.1;
 const DUREE_REVEIL: f32 = 0.9;
 
@@ -33,7 +33,7 @@ pub fn brasser(graine: u64) -> u8 {
     (x >> 56) as u8
 }
 
-fn hasard_case(x: i64, y: i64, tour: u64) -> f32 {
+pub fn hasard_case(x: i64, y: i64, tour: u64) -> f32 {
     f32::from(brasser((x as u64).wrapping_mul(73_856_093) ^ (y as u64).wrapping_mul(19_349_663) ^ tour.wrapping_mul(83_492_791))) / 255.0
 }
 
@@ -149,36 +149,7 @@ impl Matrice {
     }
 }
 
-/// Un salon vide émet en attendant une réponse. Au centre, l'empreinte de la clé.
-pub fn peindre_attente(ui: &Ui, cadre: Rect, cle: &[u8; 32]) {
-    const PAS: f32 = 9.0;
-    let (temps, attentif) = ui.input(|i| (i.time as f32, i.focused));
-    let anime = ui.style().animation_time > 0.0;
-    if anime && attentif {
-        ui.ctx().request_repaint_after_secs(1.0 / IMAGES_PAR_SECONDE);
-    }
-    let colonnes = (cadre.width() / PAS) as i64;
-    let lignes = (cadre.height() / PAS) as i64;
-    let (cx, cy) = (colonnes / 2, lignes / 2);
-    let phase = if anime { temps * 2.2 } else { 2.0 };
-    for l in 0..lignes {
-        for c in 0..colonnes {
-            let (x, y) = (c - cx, l - cy);
-            let distance = ((x * x + y * y) as f32).sqrt();
-            let niveau = if x.abs() <= 2 && y.abs() <= 2 {
-                if allume_empreinte(cle, (x + 2) as usize, (y + 2) as usize) { 1.0 } else { 0.0 }
-            } else if distance < 5.0 {
-                0.0
-            } else {
-                let crete = (distance * 0.42 - phase).sin().max(0.0).powi(5);
-                crete * (1.0 - distance / (colonnes as f32 * 0.5)).max(0.0) * 0.75
-            };
-            point(ui.painter(), cadre.min + vec2((c as f32 + 0.5) * PAS, (l as f32 + 0.5) * PAS), PAS, niveau, BLANC);
-        }
-    }
-}
-
-fn point(peintre: &Painter, centre: Pos2, pas: f32, niveau: f32, couleur: Color32) {
+pub fn point(peintre: &Painter, centre: Pos2, pas: f32, niveau: f32, couleur: Color32) {
     let palier = (niveau.clamp(0.0, 1.0) * 8.0).round() / 8.0;
     peintre.circle_filled(centre, pas * (0.25 + 0.12 * palier), ETEINT.lerp_to_gamma(couleur, palier));
 }
@@ -195,16 +166,20 @@ pub const TAILLE_NOM: (f32, f32) = (COLONNES as f32, RANGEES as f32);
 
 /// Chaque clé dessine son propre signe de 5 × 5 points, symétrique : on reconnaît quelqu'un d'un coup d'œil.
 /// Ce n'est qu'un repère, la preuve reste l'empreinte écrite.
-fn allume_empreinte(cle: &[u8; 32], colonne: usize, rangee: usize) -> bool {
+pub fn allume_empreinte(cle: &[u8; 32], colonne: usize, rangee: usize) -> bool {
     let case = rangee * 3 + colonne.min(4 - colonne);
     brasser(u64::from(cle[case]) * 65_537 + u64::from(cle[31 - case]) * 257 + case as u64) > 118
 }
 
 pub fn peindre_empreinte(peintre: &Painter, origine: Pos2, cote: f32, cle: &[u8; 32], couleur: Color32) {
+    peindre_signe(peintre, origine, cote, |colonne, rangee| allume_empreinte(cle, colonne, rangee), couleur, ETEINT);
+}
+
+pub fn peindre_signe(peintre: &Painter, origine: Pos2, cote: f32, allume: impl Fn(usize, usize) -> bool, couleur: Color32, eteint: Color32) {
     let pas = cote / 5.0;
     for rangee in 0..5 {
         for colonne in 0..5 {
-            let teinte = if allume_empreinte(cle, colonne, rangee) { couleur } else { ETEINT };
+            let teinte = if allume(colonne, rangee) { couleur } else { eteint };
             peintre.circle_filled(origine + vec2(colonne as f32 + 0.5, rangee as f32 + 0.5) * pas, pas * 0.4, teinte);
         }
     }

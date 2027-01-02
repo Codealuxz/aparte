@@ -23,8 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::photo;
 
 pub use atelier::indiquer_executable;
-pub(crate) use atelier::{Atelier, LIMITE_MEMOIRE, fabriquer, pret};
-use atelier::Matiere;
+pub(crate) use atelier::{Atelier, LIMITE_MEMOIRE, Matiere, agrandir, fabriquer, pret};
 
 pub const COTE_MAX: u32 = 960;
 pub const NIVEAUX: usize = 96;
@@ -156,6 +155,14 @@ impl Vignette {
             Corps::Image(jpeg) => photo::relire(jpeg).is_some_and(|image| image.width().max(image.height()) <= COTE_MAX as usize),
             _ => true,
         })
+    }
+
+    /// Un refus voyage dans le détail. Trop long, il n'est pas dit.
+    fn grande(image: Result<Vec<u8>, String>) -> Self {
+        match image {
+            Ok(jpeg) => Self { corps: Corps::Image(jpeg), detail: None },
+            Err(raison) => Self { corps: Corps::Rien, detail: Some(raison).filter(|raison| raison.len() <= DETAIL_MAX) },
+        }
     }
 }
 

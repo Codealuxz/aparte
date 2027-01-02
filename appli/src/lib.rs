@@ -11,4 +11,5 @@ pub mod salon;
 pub mod session;
 pub mod son;
 pub mod ui;
+pub mod temps;
 pub mod vignette;

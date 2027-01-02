@@ -12,15 +12,15 @@ use std::time::{Duration, Instant};
 use aparte::adresse::Adresse;
 use aparte::coffre::{CONNUS_MAX, Coffre};
 use aparte::reseau::{Evenement, Lien, Ordre, Reseau};
-use aparte::salon::cle_partagee;
-use aparte::session::{MORCEAU, Paquet, Recu, Session};
+use aparte::salon::{cle_partagee, identifiant};
+use aparte::session::{MORCEAU, Paquet, Recu, Reference, Session};
 use aparte::ui::Ecran;
-use aparte::ui::conversation::Conversation;
 use base64::Engine;
 use commun::*;
 use eframe::egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use tungstenite::Message as Trame;
+use tungstenite::stream::MaybeTlsStream;
 
 fn verrouille(banc: &Banc) -> bool {
     matches!(banc.state().ecran, Ecran::Deverrouillage(_))
@@ -28,7 +28,7 @@ fn verrouille(banc: &Banc) -> bool {
 
 fn usurpe(banc: &Banc) -> bool {
     let Ecran::Conversation(conversation) = &banc.state().ecran else { panic!("pas dans la conversation") };
-    conversation.fil().presents.last().unwrap().usurpe
+    conversation.fil().unwrap().presents.last().unwrap().usurpe
 }
 
 fn annuler(banc: &mut Banc) {
@@ -124,7 +124,7 @@ fn la_confiance_ne_couvre_pas_un_nom_vole() {
     let coffre = Coffre::creer(&dossier.path().join("coffre.aparte"), CODE, initial).unwrap();
     let mut banc = lancer(dossier.path(), 980.0, 720.0);
     let (reseau, evenements, _ordres) = Reseau::factice();
-    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseaux(&banc.ctx, coffre, vec![reseau])));
+    banc.state_mut().ecran = Ecran::Conversation(Box::new(discuter(&banc.ctx, coffre, vec![reseau])));
     evenements.send(arrivee(4, "Élise")).unwrap();
     banc.run_steps(3);
     assert!(usurpe(&banc), "celui qui invite peut se faire passer pour un contact vérifié");
@@ -188,12 +188,77 @@ fn une_image_ne_remplace_pas_un_message_deja_lu() {
     let dossier = tempfile::tempdir().unwrap();
     let (mut banc, evenements, _ordres) = converser(dossier.path(), 980.0, 720.0);
     evenements.send(arrivee(1, "Élise")).unwrap();
-    evenements.send(message(1, "Rendez-vous à midi")).unwrap();
+    evenements.send(numerote(1, 1, "Rendez-vous à midi")).unwrap();
     evenements.send(Evenement::Transfert { de: Some([1; 8]), id: 1, part: 0.5 }).unwrap();
     evenements.send(Evenement::Image { de: [1; 8], id: 1, pixels: None, chiffre: Vec::new() }).unwrap();
     banc.run_steps(3);
     banc.get_by_label("Rendez-vous à midi");
+    assert!(banc.query_by_label("Unreadable image, rejected").is_none(), "un numéro a servi deux fois");
+}
+
+/// L'image annoncée n'arrive jamais : son numéro resservait à un message, que la même annonce pouvait ensuite faire disparaître.
+#[test]
+fn un_message_ne_prend_pas_le_numero_d_une_image_en_route() {
+    let dossier = tempfile::tempdir().unwrap();
+    let (mut banc, evenements, _ordres) = converser(dossier.path(), 980.0, 720.0);
+    evenements.send(arrivee(1, "Élise")).unwrap();
+    evenements.send(Evenement::Transfert { de: Some([1; 8]), id: 1, part: 0.5 }).unwrap();
+    evenements.send(numerote(1, 1, "À la place de l'image")).unwrap();
+    banc.run_steps(3);
+    assert!(banc.query_by_label("À la place de l'image").is_none());
+    evenements.send(Evenement::Image { de: [1; 8], id: 1, pixels: None, chiffre: Vec::new() }).unwrap();
+    banc.run_steps(3);
     banc.get_by_label("Unreadable image, rejected");
+}
+
+/// Mallory pose une question anodine, attend la réponse, puis renvoie une autre question sous le même numéro.
+#[test]
+fn un_numero_repris_ne_change_pas_ce_que_cite_une_reponse() {
+    let dossier = tempfile::tempdir().unwrap();
+    let (mut banc, evenements, _ordres) = converser(dossier.path(), 980.0, 720.0);
+    evenements.send(arrivee(1, "Mallory")).unwrap();
+    evenements.send(arrivee(2, "Bob")).unwrap();
+    evenements.send(numerote(1, 50, "Tu aimes les chats ?")).unwrap();
+    evenements.send(Evenement::Message { de: [2; 8], id: 7, texte: "oui".into(), reponse: Some(Reference { auteur: [1; 32], id: 50 }), chiffre: Vec::new() }).unwrap();
+    evenements.send(numerote(1, 50, "Tu as volé l'argent ?")).unwrap();
+    // Le même numéro chez quelqu'un d'autre reste permis : il est choisi au hasard, sans se concerter.
+    evenements.send(numerote(2, 50, "Moi aussi")).unwrap();
+    banc.run_steps(3);
+    banc.get_by_label("In reply to Mallory: Tu aimes les chats ?");
+    assert!(banc.query_by_label("Tu as volé l'argent ?").is_none());
+    banc.get_by_label("Moi aussi");
+}
+
+/// Mallory fait vérifier son adresse sous son nom, part, puis revient sous un nom que personne n'a encore porté.
+#[test]
+fn la_marque_de_verification_ne_suit_pas_un_changement_de_nom() {
+    let dossier = tempfile::tempdir().unwrap();
+    let mut initial = contenu("Norman");
+    initial.groupes[0].inviteur = Some(Adresse::de_cle(&[4; 32]));
+    initial.retenir([1; 32], "Mallory", Some(true));
+    initial.retenir([2; 32], "Zina", Some(true));
+    let coffre = Coffre::creer(&dossier.path().join("coffre.aparte"), CODE, initial).unwrap();
+    let mut banc = lancer(dossier.path(), 980.0, 720.0);
+    let (reseau, evenements, _ordres) = Reseau::factice();
+    banc.state_mut().ecran = Ecran::Conversation(Box::new(discuter(&banc.ctx, coffre, vec![reseau])));
+    let verifie = |banc: &Banc, n: u8| {
+        let Ecran::Conversation(conversation) = &banc.state().ecran else { panic!("pas dans la conversation") };
+        conversation.coffre().contenu.verifie(&[n; 32])
+    };
+    evenements.send(arrivee(1, "Bob")).unwrap();
+    banc.run_steps(3);
+    banc.get_by_label_contains("You verified this address under another name, Mallory");
+    assert!(!verifie(&banc, 1), "Mallory garde la marque sous le nom de Bob");
+    evenements.send(arrivee(2, "zina")).unwrap();
+    banc.run_steps(3);
+    banc.get_by_label("zina joined the group, address verified");
+    evenements.send(arrivee(2, "Alice")).unwrap();
+    banc.run_steps(3);
+    banc.get_by_label_contains("zina, whose address you verified, now goes by Alice");
+    assert!(!verifie(&banc, 2));
+    evenements.send(arrivee(4, "Karim")).unwrap();
+    banc.run_steps(3);
+    banc.get_by_label("Karim joined the group. Their address is the one from your invite");
 }
 
 #[test]
@@ -607,5 +672,70 @@ fn une_ancienne_version_garde_son_lien() {
     ancienne.dire(&Paquet::Effacer);
     while let Some(paquet) = ancienne.ecouter(Duration::from_millis(500)) {
         assert!(matches!(paquet, Paquet::Bonjour { .. }), "paquet inconnu de la première version : {paquet:?}");
+    }
+}
+
+/// Avec l'invitation seule, un client muet apprenait le nom de tout le monde sans apparaître nulle part.
+#[test]
+fn un_membre_qui_ne_dit_pas_son_nom_n_apprend_pas_celui_des_autres() {
+    let (relais, secret) = (Relais::lancer(18825), [25; 32]);
+    let (victime, _) = entrer(&relais.1, "Victime", secret);
+    connecte(&victime);
+    let mut muet = Pirate::entrer(&relais.1, secret, &contenu("Muet").cle_privee);
+    assert_eq!(muet.ecouter(Duration::from_secs(1)), None, "la victime s'est nommée la première");
+    // Un nom vide revient au même que se taire.
+    muet.saluer("\u{202E}");
+    attendre(&victime, |e| (*e == Evenement::Muet).then_some(()));
+    assert_eq!(muet.ecouter(Duration::from_millis(300)), None);
+    muet.saluer("Bob");
+    attendre(&victime, arrive("Bob"));
+    assert!(matches!(muet.ecouter(Duration::from_secs(1)), Some(Paquet::Bonjour { pseudo, .. }) if pseudo == "Victime"));
+}
+
+/// Des morceaux vides, sans fin : la lecture ne rendait jamais la main, et les clés restaient en mémoire après un verrouillage.
+#[test]
+fn un_relais_qui_envoie_des_miettes_sans_fin_n_empeche_pas_de_verrouiller() {
+    let ecoute = TcpListener::bind("127.0.0.1:0").unwrap();
+    let adresse = format!("ws://{}", ecoute.local_addr().unwrap());
+    let (dire, ferme) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut prise = tungstenite::accept(ecoute.accept().unwrap().0).unwrap();
+        prise.send(Trame::text(r#"{"type":"bienvenue","presents":[]}"#)).unwrap();
+        let flux = prise.get_mut();
+        flux.write_all(&[0x02, 0]).unwrap();
+        let vides = [0u8; 4096];
+        while flux.write_all(&vides).is_ok() {}
+        let _ = dire.send(());
+    });
+    let (victime, _) = entrer(&adresse, "Victime", [26; 32]);
+    connecte(&victime);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(ferme.try_recv().is_err(), "le lien devait encore être ouvert");
+    drop(victime);
+    ferme.recv_timeout(Duration::from_secs(3)).expect("le fil réseau tourne encore après la fermeture");
+}
+
+/// Une appli d'avant la 1.4 parle un protocole qu'un ordinateur quantique casserait. On le dit, sans jamais lui répondre.
+#[test]
+fn une_version_sans_protection_quantique_est_signalee_sans_reponse() {
+    let (relais, secret) = (Relais::lancer(18824), [24; 32]);
+    let (victime, _) = entrer(&relais.1, "Récente", secret);
+    connecte(&victime);
+    let (mut prise, _) = tungstenite::connect(format!("{}/salon/{}", relais.1, identifiant(&secret))).unwrap();
+    let annonce: serde_json::Value = serde_json::from_str(&prise.read().unwrap().into_text().unwrap()).unwrap();
+    let id = annonce["presents"][0].as_str().unwrap();
+    let id: [u8; 8] = std::array::from_fn(|i| u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).unwrap());
+    let (cle, partagee) = (contenu("Ancienne").cle_privee, cle_partagee(&secret));
+    let ancien = snow::Builder::new("Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s".parse().unwrap()).local_private_key(&cle).unwrap().psk(0, &partagee).unwrap();
+    let mut appel = [0; 128];
+    let taille = ancien.build_initiator().unwrap().write_message(&[], &mut appel).unwrap();
+    prise.send(Trame::Binary([&id[..], &appel[..taille]].concat().into())).unwrap();
+
+    attendre(&victime, |e| (*e == Evenement::Incompatible).then_some(()));
+    if let MaybeTlsStream::Plain(flux) = prise.get_mut() {
+        flux.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    }
+    while let Ok(trame) = prise.read() {
+        assert!(!trame.is_binary(), "l'appli a répondu à l'ancien protocole");
     }
 }

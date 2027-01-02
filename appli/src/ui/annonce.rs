@@ -303,7 +303,7 @@ impl Annonce {
         let largeur = croix.left() - rect.left() - 66.0;
         ecrire_ligne(ui, origine + vec2(66.0, 16.0), Align2::LEFT_TOP, &titre, gras(14.0), teinte(couleur), largeur);
         ecrire_ligne(ui, origine + vec2(66.0, 37.0), Align2::LEFT_TOP, &detail, mono(12.5), teinte(GRIS), rect.width() - 82.0);
-        peindre_icone(ui, icone::fermer(), croix.center(), 14.0, teinte(if croix_visee { BLANC } else { GRIS }));
+        peindre_icone(ui, icone::fermer(), croix.center(), ICONE, teinte(if croix_visee { BLANC } else { GRIS }));
 
         self.peindre_apercu(ui, APERCU.translate(origine.to_vec2()), souris, force);
 

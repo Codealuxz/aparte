@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aparte::coffre::Coffre;
+use aparte::coffre::{Coffre, ErreurCoffre};
 use aparte::fichiers::{Reserve, Suivi};
 use aparte::ui::{Appli, Ecran};
 use aparte::vignette::indiquer_executable;
@@ -101,10 +101,21 @@ fn remplir(cle: &Path, nombre: usize) {
         std::fs::write(&source, vec![7; 3usize.pow(i as u32 + 3)]).unwrap();
         reserve.deposer(&source, &Suivi::default()).unwrap();
     }
-    let modeles = chiffres(cle);
-    for i in modeles.len()..nombre {
-        std::fs::copy(&modeles[i % modeles.len()], cle.join("coffre-fort").join(format!("{i:032x}.aparte"))).unwrap();
-    }
+    // Copier un fichier chiffré sous un autre nom ne marche plus : chacun est vraiment déposé, plusieurs à la fois.
+    let reste: Vec<usize> = (noms.len()..nombre).collect();
+    std::thread::scope(|fils| {
+        for part in reste.chunks(reste.len().div_ceil(8).max(1)) {
+            let (reserve, noms) = (&reserve, &noms);
+            fils.spawn(move || {
+                let sources = tempfile::tempdir().unwrap();
+                for i in part {
+                    let source = sources.path().join(noms[i % noms.len()]);
+                    std::fs::write(&source, vec![7; 3usize.pow((i % noms.len()) as u32 + 3)]).unwrap();
+                    reserve.deposer(&source, &Suivi::default()).unwrap();
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -369,6 +380,50 @@ fn petite_fenetre() {
     apercu(&mut banc, "87-small-progress");
 }
 
+/// Une vraie image de clé exFAT, relue octet par octet après l'avoir éjectée : ce qui n'est plus censé exister ne s'y trouve plus.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "monte une image de disque"]
+fn une_cle_exfat_ne_garde_rien_de_ce_qui_est_efface() {
+    let dossier = tempfile::tempdir().unwrap();
+    let (image, cle) = (dossier.path().join("cle.dmg"), dossier.path().join("cle"));
+    let hdiutil = |arguments: &[&str]| assert!(std::process::Command::new("hdiutil").args(arguments).stdout(std::process::Stdio::null()).status().unwrap().success(), "{arguments:?}");
+    let (image, montage) = (image.to_str().unwrap(), cle.to_str().unwrap());
+    hdiutil(&["create", "-size", "24m", "-fs", "ExFAT", "-volname", "ESSAI", "-layout", "NONE", image]);
+    let monter = || hdiutil(&["attach", image, "-nobrowse", "-mountpoint", montage]);
+    monter();
+    let chemin = cle.join("coffre.aparte");
+    let mut coffre = Coffre::creer(&chemin, CODE, contenu("Norman")).unwrap();
+    let premier = std::fs::read(&chemin).unwrap();
+    let source = dossier.path().join("secret.txt");
+    std::fs::write(&source, "à oublier").unwrap();
+    let reserve = Reserve::ouvrir(&coffre);
+    let [oublie, garde] = [(); 2].map(|()| reserve.deposer(&source, &Suivi::default()).unwrap());
+    let ecrit = |id: &[u8; 16]| std::fs::read(cle.join("coffre-fort").join(id.iter().map(|o| format!("{o:02x}")).collect::<String>() + ".aparte")).unwrap();
+    let (sel_oublie, sel_garde) = (ecrit(&oublie.id)[8..40].to_vec(), ecrit(&garde.id)[8..40].to_vec());
+    reserve.supprimer(&oublie.id).unwrap();
+    coffre.changer_code("hangar tambour pluie").unwrap();
+    for _ in 0..20 {
+        coffre.enregistrer().unwrap();
+    }
+    hdiutil(&["detach", montage]);
+
+    let brut = std::fs::read(image).unwrap();
+    let trouve = |octets: &[u8]| brut.windows(octets.len()).filter(|f| *f == octets).count();
+    assert_eq!(trouve(&sel_garde), 1, "l'image ne se lit pas comme prévu");
+    assert_eq!(trouve(&sel_oublie), 0, "le fichier supprimé se récupère");
+    assert_eq!(trouve(&premier[20..60]), 0, "l'ancien code ouvre encore un coffre resté sur la clé");
+    assert_eq!(trouve(b"APARTE2\0"), 1, "il reste d'anciens coffres");
+
+    monter();
+    let coffre = Coffre::ouvrir_seul(&chemin, "hangar tambour pluie");
+    let seconde = Coffre::ouvrir_seul(&chemin, "hangar tambour pluie").err();
+    let relu = coffre.map(|coffre| Reserve::ouvrir(&coffre).lire(&garde.id, 100, &Suivi::default()).unwrap());
+    hdiutil(&["detach", montage]);
+    assert_eq!(*relu.unwrap(), "à oublier".as_bytes());
+    assert_eq!(seconde, Some(ErreurCoffre::DejaOuvert), "deux fenêtres ouvrent la même clé");
+}
+
 /// De vrais fichiers, pris dans le dossier que donne APARTE_ECHANTILLON : `cargo test --test coffre_fort -- --ignored`.
 #[test]
 #[ignore = "demande un dossier de vrais fichiers"]
@@ -403,5 +458,44 @@ fn vrais_fichiers() {
         avancer(&mut banc, Duration::from_millis(1100));
         apercu(&mut banc, &format!("92-real-{rang:02}"));
         cliquer(&mut banc, "Next file");
+    }
+}
+
+/// Une vraie clé préparée par la 1.3.0, avec trois fichiers et leurs aperçus. La mise à jour se fait seule, sans ouvrir l'onglet.
+#[test]
+fn une_cle_de_la_1_3_passe_a_la_nouvelle_cle_sans_rien_perdre() {
+    let cle = tempfile::tempdir().unwrap();
+    zip::ZipArchive::new(std::io::Cursor::new(include_bytes!("commun/coffre-1.3.0.zip"))).unwrap().extract(cle.path()).unwrap();
+    let marques = || {
+        let mut marques: Vec<_> = std::fs::read_dir(cle.path().join("coffre-fort")).unwrap().map(|e| std::fs::read(e.unwrap().path()).unwrap()[..7].to_vec()).collect();
+        marques.sort();
+        marques.iter().map(|m| String::from_utf8_lossy(m).into_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(marques(), ["APFORT1", "APFORT1", "APFORT1", "APVIGN1", "APVIGN1", "APVIGN1"]);
+
+    let mut banc = commun::lancer(cle.path(), 980.0, 720.0);
+    taper(&mut banc, "Passcode", ANCIEN_CODE);
+    banc.key_press(Key::Enter);
+    jusqua(&mut banc, |_| marques() == ["APFORT2", "APFORT2", "APFORT2", "APVIGN2", "APVIGN2", "APVIGN2"]);
+    jusqua(&mut banc, |b| matches!(&b.state().ecran, Ecran::Conversation(c) if !c.coffre.contenu.fichiers_a_convertir));
+    ouvrir(&mut banc);
+    banc.get_by_label("3 files re-encrypted with the new vault key.");
+    apercu(&mut banc, "78-vault-upgraded");
+    drop(banc);
+
+    let coffre = Coffre::ouvrir(&cle.path().join("coffre.aparte"), ANCIEN_CODE).unwrap();
+    assert!(!coffre.contenu.fichiers_a_convertir && coffre.contenu.cle_fichiers.is_some());
+    let reserve = Reserve::ouvrir(&coffre);
+    let inventaire = reserve.lister().unwrap();
+    assert_eq!((inventaire.fichiers.len(), inventaire.illisibles, inventaire.anciens.len()), (3, 0, 0));
+    for fichier in &inventaire.fichiers {
+        let clair = reserve.lire(&fichier.id, u64::MAX, &Suivi::default()).unwrap();
+        match fichier.nom.as_str() {
+            "notes de Venise.txt" => assert_eq!(*clair, "le portail côté canal est ouvert".as_bytes()),
+            "canal.png" => assert_eq!(image::load_from_memory(&clair).unwrap().width(), 320),
+            "vide.bin" => assert!(clair.is_empty()),
+            autre => panic!("{autre}"),
+        }
+        assert!(reserve.vignette(&fichier.id).is_some(), "{} a perdu son aperçu", fichier.nom.as_str());
     }
 }

@@ -33,13 +33,15 @@ pub fn choisir_pseudo(pseudo: &str) -> Result<String, &'static str> {
     let propre = nettoyer_pseudo(pseudo).ok_or("You need a name with at least one letter or number.")?;
     match &propre {
         p if MOI.iter().any(|moi| meme_nom(p, moi)) => Err("That's how aparte labels your own messages. Pick another name."),
+        p if est_reserve(p) && !meme_nom(p, TOUS) => Err("aparte uses “verified” for checked addresses. Pick another name."),
         p if meme_nom(p, TOUS) => Err("“@everyone” already pings the whole group. Pick another name."),
         _ => Ok(propre),
     }
 }
 
+/// Les noms que l'appli emploie, et ceux qui imiteraient sa marque de vérification.
 pub fn est_reserve(pseudo: &str) -> bool {
-    MOI.iter().chain([&TOUS]).any(|nom| meme_nom(pseudo, nom))
+    MOI.iter().chain([&TOUS]).any(|nom| meme_nom(pseudo, nom)) || silhouette(pseudo).contains(&silhouette("verifi"))
 }
 
 /// Vrai si deux pseudos se confondent à l'œil : casse, accents, espaces, ou lettres jumelles d'un autre alphabet.
@@ -56,9 +58,13 @@ fn silhouette(pseudo: &str) -> String {
         .map(|c| match c {
             'i' | '1' => 'l',
             '0' => 'o',
+            '5' => 's',
+            '8' => 'b',
+            'q' | '9' => 'g',
             c => c,
         })
-        .collect()
+        .collect::<String>()
+        .replace("vv", "w")
 }
 
 #[cfg(test)]
@@ -85,13 +91,16 @@ mod tests {
 
     #[test]
     fn jumeaux_reconnus() {
-        for (un, autre) in [("Alice", "alice"), ("Alice", "Аlice"), ("Alice", "AIice"), ("Alice", "A1ice"), ("Élise", "Elise"), ("Élise", "E\u{301}lise"), ("Bob", "B o b."), ("Bob", "B0b"), ("moi", "Moi"), ("moi", "mоi")] {
+        for (un, autre) in [("Alice", "alice"), ("Alice", "Аlice"), ("Alice", "AIice"), ("Alice", "A1ice"), ("Élise", "Elise"), ("Élise", "E\u{301}lise"), ("Bob", "B o b."), ("Bob", "B0b"), ("moi", "Moi"), ("moi", "mоi"), ("Bob", "8ob"), ("William", "VVilliam"), ("Morgan", "Morqan"), ("Morgan", "M0rgan")] {
             assert!(meme_nom(un, autre), "{un} et {autre}");
         }
         for (un, autre) in [("Alice", "Alicia"), ("Zina", "Élise"), ("Bob 2", "Bob 3"), ("Саша", "Маша")] {
             assert!(!meme_nom(un, autre), "{un} et {autre}");
         }
         assert!(choisir_pseudo("Moira").is_ok() && choisir_pseudo("Mehdi").is_ok());
+        for imite in ["Bob (verified)", "Zina VERIFIED", "verifié", "Bob ver1fied"] {
+            assert!(choisir_pseudo(imite).is_err() && est_reserve(imite), "{imite}");
+        }
         for pris in ["Me", "ME", "moi", "Everyone", "everyοne"] {
             assert!(choisir_pseudo(pris).is_err() && est_reserve(pris), "{pris}");
         }

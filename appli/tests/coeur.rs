@@ -51,12 +51,12 @@ fn coffre_abime_ou_trafique() {
 
 #[test]
 fn invitation_aller_retour_et_refus() {
-    let texte = Invitation { secret: [9; 32], inviteur: Adresse([5; 20]), relais: "wss://relais.exemple.fr".into(), nom: None }.ecrire();
+    let texte = Invitation { secret: [9; 32], inviteur: Adresse([5; 20]), relais: "wss://relais.exemple.fr".into(), nom: None, a_deux: false }.ecrire();
     let (debut, fin) = texte.split_at(20);
     let relue = Invitation::lire(&format!("  {debut}\n {fin} ")).unwrap();
     assert_eq!((relue.secret, relue.inviteur, relue.relais.as_str()), ([9; 32], Adresse([5; 20]), "wss://relais.exemple.fr"));
     for mauvaise in ["", "bonjour", "aparte-", "aparte-é", &texte[..texte.len() - 1], &texte.replacen('J', "K", 1)] {
-        if mauvaise != texte {
+        if mauvaise != *texte {
             assert!(Invitation::lire(mauvaise).is_err(), "{mauvaise}");
         }
     }
@@ -67,7 +67,7 @@ fn relais_chiffre_obligatoire_hors_reseau_local() {
     for bonne in ["wss://a.fr", "wss://a.fr:444/chat/", "ws://localhost:8787", "ws://192.168.1.20:8787"] {
         assert!(verifier_relais(bonne).is_ok(), "{bonne}");
     }
-    for mauvaise in ["", "a.fr", "ws://a.fr", "ws://8.8.8.8", "https://a.fr", "wss://"] {
+    for mauvaise in ["", "a.fr", "ws://a.fr", "ws://8.8.8.8", "https://a.fr", "wss://", "wss://aparte.codealuxz.fr@b.fr", "wss://a:b@b.fr", "wss://a.fr?x=1", "wss://a.fr#x", "ws://192.168.1.1/reboot", "ws://192.168.1.1/?x="] {
         assert!(verifier_relais(mauvaise).is_err(), "{mauvaise}");
     }
 }
@@ -115,10 +115,10 @@ fn un_morceau_d_image_tient_dans_une_trame_du_relais() {
 
 #[test]
 fn codes_faciles_refuses() {
-    for facile in ["12345678", "aaaaaaaaaaaa", "password1", "azertyuiop", "20102010", "aparte2027", "abcdefgh"] {
+    for facile in ["12345678", "aaaaaaaaaaaa", "password1", "azertyuiop", "20102010", "aparte2027", "abcdefgh", "soleil2024", "soleil marseille", "SoleilMarseille13!", "marseille marseille marseille", commun::ANCIEN_CODE] {
         assert!(code_trop_facile(facile), "{facile}");
     }
-    for bon in [commun::CODE, "canal lumiere portail", "h7!kQz2-vR"] {
+    for bon in [commun::CODE, "pluie tambour hangar", "pluie-tambour-hangar", "PluieTambourHangar", "h7!kQz2-vR", "xkqzvbnwtrpl", "8374 0192 5563 97"] {
         assert!(!code_trop_facile(bon), "{bon}");
     }
 }
@@ -147,6 +147,45 @@ fn creer_n_ecrase_pas_une_copie_encore_bonne() {
     assert_eq!(Coffre::creer(&chemin, CODE, contenu("Intrus")).err(), Some(ErreurCoffre::DejaPresent));
     Coffre::recuperer(&chemin);
     assert_eq!(Coffre::ouvrir(&chemin, CODE).unwrap().contenu.pseudo, "Norman");
+}
+
+/// Deux fenêtres sur la même clé : la seconde à enregistrer effaçait le travail de l'autre, même un changement de code.
+#[test]
+fn une_fenetre_n_ecrase_pas_le_travail_d_une_autre() {
+    let dossier = tempfile::tempdir().unwrap();
+    let chemin = dossier.path().join("coffre.aparte");
+    let mut premiere = Coffre::creer(&chemin, CODE, contenu("Norman")).unwrap();
+    let seconde = Coffre::ouvrir(&chemin, CODE).unwrap();
+    premiere.enregistrer().unwrap();
+    premiere.changer_code("hangar tambour pluie").unwrap();
+    assert_eq!(seconde.enregistrer().err(), Some(ErreurCoffre::Change));
+    assert!(Coffre::ouvrir(&chemin, "hangar tambour pluie").is_ok(), "l'ancien code est revenu");
+    // Supprimé par erreur pendant que l'appli est ouverte, le coffre se remet en place.
+    std::fs::remove_file(&chemin).unwrap();
+    premiere.enregistrer().unwrap();
+    assert!(Coffre::ouvrir(&chemin, "hangar tambour pluie").is_ok());
+}
+
+/// Un lien posé sur la clé ferait lire, ou écraser, un fichier de l'ordinateur.
+#[cfg(unix)]
+#[test]
+fn aucun_lien_n_est_suivi_autour_du_coffre() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let dossier = tempfile::tempdir().unwrap();
+    let (chemin, victime) = (dossier.path().join("coffre.aparte"), dossier.path().join("victime"));
+    std::fs::write(&victime, b"important").unwrap();
+    symlink(&victime, dossier.path().join("coffre.nouveau")).unwrap();
+    let coffre = Coffre::creer(&chemin, CODE, contenu("Norman")).unwrap();
+    assert_eq!(std::fs::read(&victime).unwrap(), b"important");
+    assert_eq!(chemin.symlink_metadata().unwrap().mode() & 0o777, 0o600, "un autre compte peut lire le coffre");
+    drop(coffre);
+
+    let ailleurs = dossier.path().join("ailleurs");
+    std::fs::rename(&chemin, &ailleurs).unwrap();
+    symlink(&ailleurs, &chemin).unwrap();
+    assert_eq!(Coffre::ouvrir(&chemin, CODE).err(), Some(ErreurCoffre::Abime));
+    std::fs::remove_file(&ailleurs).unwrap();
+    assert_eq!(Coffre::creer(&chemin, CODE, contenu("Intrus")).err(), Some(ErreurCoffre::DejaPresent), "un lien cassé passe pour une clé neuve");
 }
 
 #[test]
@@ -250,7 +289,7 @@ fn adresse_aller_retour_et_fautes() {
 
 #[test]
 fn une_invitation_donne_le_nom_du_groupe() {
-    let invitation = |nom: Option<&str>| Invitation { secret: [9; 32], inviteur: Adresse([5; 20]), relais: "wss://relais.exemple.fr".into(), nom: nom.map(Into::into) };
+    let invitation = |nom: Option<&str>| Invitation { secret: [9; 32], inviteur: Adresse([5; 20]), relais: "wss://relais.exemple.fr".into(), nom: nom.map(Into::into), a_deux: false };
     for nom in [None, Some("Canal"), Some("É"), Some("日本語日本語日本語日本語日本語日本語日本語日本語")] {
         let relue = Invitation::lire(&invitation(nom).ecrire()).unwrap();
         assert_eq!((relue.nom.as_deref(), relue.relais.as_str(), relue.secret), (nom, "wss://relais.exemple.fr", [9; 32]), "{nom:?}");

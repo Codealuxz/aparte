@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use aparte::coffre::{Coffre, Contenu, Groupe};
 use aparte::reseau::{Acces, Evenement, IdMembre, Lien, Ordre, Reseau};
 use aparte::salon::{cle_partagee, identifiant};
 use aparte::session::{Paquet, Recu, Session, nouvelle_identite};
+use aparte::ui::accueil::Lieu;
 use aparte::ui::conversation::Conversation;
 use aparte::ui::{Appli, Ecran};
 use eframe::egui::{Key, Modifiers, Role, vec2};
@@ -20,14 +22,19 @@ use egui_kittest::kittest::Queryable;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message as Trame, WebSocket};
 
-pub const CODE: &str = "pluie tambour 42";
+pub const CODE: &str = "canal lumiere portail";
+/// Celui du coffre d'essai fait avec la 1.3.0, qui acceptait des codes plus faibles.
+#[allow(dead_code)]
+pub const ANCIEN_CODE: &str = "pluie tambour 42";
 
 pub fn contenu(pseudo: &str) -> Contenu {
-    Contenu::nouveau(pseudo.into(), nouvelle_identite().unwrap(), groupe("My group", 7))
+    let mut contenu = Contenu::nouveau(pseudo.into(), nouvelle_identite().unwrap());
+    contenu.groupes.push(groupe("My group", 7));
+    contenu
 }
 
 pub fn groupe(nom: &str, secret: u8) -> Groupe {
-    Groupe { nom: nom.into(), secret: [secret; 32], relais: "wss://relais.exemple.fr".into(), inviteur: None }
+    Groupe { nom: nom.into(), secret: [secret; 32], relais: "wss://relais.exemple.fr".into(), inviteur: None, duo: None }
 }
 
 pub struct Relais(Child, pub String);
@@ -58,7 +65,7 @@ impl Drop for Relais {
 
 pub fn entrer(relais: &str, pseudo: &str, secret: [u8; 32]) -> (Reseau, [u8; 32]) {
     let identite = contenu(pseudo);
-    let acces = Acces { relais: relais.into(), secret: secret.into(), cle_privee: identite.cle_privee.into(), pseudo: pseudo.into() };
+    let acces = Acces { relais: relais.into(), secret: secret.into(), cle_privee: identite.cle_privee.into(), pseudo: pseudo.into(), place: None };
     (Reseau::demarrer(acces, || {}), identite.cle_publique)
 }
 
@@ -162,6 +169,7 @@ impl Pirate {
 pub type Banc = Harness<'static, Appli>;
 
 pub fn lancer(dossier: &Path, largeur: f32, hauteur: f32) -> Banc {
+    aparte::ui::presse::A_BLANC.store(true, Ordering::Relaxed);
     let coffre = dossier.join("coffre.aparte");
     let mut banc = Harness::builder()
         .with_size(vec2(largeur, hauteur))
@@ -207,12 +215,19 @@ pub fn remplacer(banc: &mut Banc, nom: &str, texte: &str) {
     taper(banc, nom, texte);
 }
 
+/// L'écran des messages, la première discussion ouverte.
+pub fn discuter(ctx: &eframe::egui::Context, coffre: Coffre, reseaux: Vec<Reseau>) -> Conversation {
+    let mut conversation = Conversation::avec_reseaux(ctx, coffre, reseaux);
+    conversation.aller(ctx, Lieu::Fil(0));
+    conversation
+}
+
 /// Une conversation déjà ouverte, branchée sur un faux réseau.
 pub fn converser(dossier: &Path, largeur: f32, hauteur: f32) -> (Banc, Sender<Evenement>, Receiver<Ordre>) {
     let coffre = Coffre::creer(&dossier.join("coffre.aparte"), CODE, contenu("Norman")).unwrap();
     let mut banc = lancer(dossier, largeur, hauteur);
     let (reseau, evenements, ordres) = Reseau::factice();
-    let conversation = Conversation::avec_reseaux(&banc.ctx, coffre, vec![reseau]);
+    let conversation = discuter(&banc.ctx, coffre, vec![reseau]);
     banc.state_mut().ecran = Ecran::Conversation(Box::new(conversation));
     evenements.send(Evenement::Lien(Lien::Connecte)).unwrap();
     banc.input_mut().focused = true;
@@ -224,8 +239,10 @@ pub fn arrivee(n: u8, pseudo: &str) -> Evenement {
     Evenement::Arrivee { id: [n; 8], cle: [n; 32], pseudo: pseudo.into() }
 }
 
+/// Comme dans l'appli, chaque message a son propre numéro.
 pub fn message(n: u8, texte: &str) -> Evenement {
-    numerote(n, 1, texte)
+    static SUIVANT: AtomicU64 = AtomicU64::new(1 << 32);
+    numerote(n, SUIVANT.fetch_add(1, Ordering::Relaxed), texte)
 }
 
 pub fn numerote(n: u8, id: u64, texte: &str) -> Evenement {
@@ -235,7 +252,7 @@ pub fn numerote(n: u8, id: u64, texte: &str) -> Evenement {
 
 pub fn presents(banc: &Banc) -> usize {
     match &banc.state().ecran {
-        Ecran::Conversation(c) => c.fil().presents.len(),
+        Ecran::Conversation(c) => c.fil().expect("aucune discussion ouverte").presents.len(),
         _ => panic!("pas dans la conversation"),
     }
 }

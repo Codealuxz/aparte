@@ -52,7 +52,8 @@ for systeme in $systemes; do
         plutil -replace "$champ" -string "$version" "$appli/Info.plist"
       done
       cp ressources/aparte.icns "$appli/Resources/"
-      codesign --force --sign - "$sortie/aparte.app"
+      # « runtime » : un autre programme ne peut ni glisser son code dans l'appli au lancement, ni lire sa mémoire.
+      codesign --force --options runtime --sign - "$sortie/aparte.app"
       ;;
     windows)
       cargo build --release --bin aparte --target x86_64-pc-windows-gnu

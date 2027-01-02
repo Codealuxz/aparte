@@ -1,9 +1,11 @@
+pub mod accueil;
 pub mod annonce;
 pub mod barre;
 pub mod billet;
 pub mod cadre;
 pub mod coffre_fort;
 pub mod conversation;
+pub mod ecran;
 pub mod entree;
 pub mod explorateur;
 pub mod feu;

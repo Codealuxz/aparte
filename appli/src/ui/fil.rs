@@ -1,26 +1,28 @@
-//! Un groupe ouvert : son lien avec le relais, ses présents, ses messages. Il vit aussi quand un autre groupe est à l'écran.
+//! Un groupe ou une discussion à deux : son lien avec le relais, ses présents, ses messages. Il vit aussi quand il n'est pas à l'écran.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, ColorImage, Frame, Margin, Rect, ScrollArea, Ui, UiBuilder, pos2, vec2};
+use eframe::egui::{self, Align, ColorImage, Frame, Margin, Rect, ScrollArea, Ui, pos2};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::annonce::{Apercu, Expediteur, Nouvelle, Quoi};
-use super::billet::{Auteur, BORD, Billet, Citation, Clic, Contexte, Marge};
+use super::billet::{Auteur, BORD, Billet, Carton, Citation, Clic, Contexte, Marge};
 use super::conversation::HAUTEUR_FRAPPE;
 use super::feu::{Brasier, Trace};
 use super::images::Vue;
-use super::matrice::peindre_attente;
-use super::panneaux::Panneau;
+use super::accueil::{ENSEMBLE, Lieu, annoncer, sous_l_annonce};
+use super::ecran;
+use super::panneaux::{Panneau, Suite};
 use super::theme::*;
 use crate::adresse::Adresse;
 use crate::coffre::{Coffre, Contenu, Groupe, hasard};
 use crate::mentions;
 use crate::photo::Photo;
-use crate::pseudo::meme_nom;
-use crate::reseau::{Acces, Evenement, IdMembre, Lien, Ordre, Reseau};
+use crate::pseudo::{meme_nom, nettoyer_nom};
+use crate::reseau::{Acces, Evenement, IdMembre, Lien, Ordre, Place, Reseau};
+use crate::salon::Invitation;
 use crate::session::{Reference, TEXTE_MAX};
 
 const BILLETS_MAX: usize = 500;
@@ -41,24 +43,29 @@ const FRAPPE: Duration = Duration::from_secs(3);
 pub struct Present {
     pub id: IdMembre,
     pub cle: [u8; 32],
+    /// Ce qui s'affiche : le nom que l'utilisateur lui a donné, sinon celui qu'il annonce.
     pub pseudo: String,
+    pub annonce: String,
     pub usurpe: bool,
 }
 
 pub struct Fil {
+    pub a_deux: bool,
     pub presents: Vec<Present>,
     pub reseau: Reseau,
     pub lien: Lien,
     pub lien_depuis: Instant,
     pub saisie: String,
     pub reponse: Option<Reference>,
-    /// Arrivés pendant qu'un autre groupe était à l'écran.
+    /// Arrivés pendant qu'autre chose était à l'écran.
     pub non_lus: usize,
     pub pings: usize,
     /// La dernière fois que les autres ont su que l'utilisateur écrivait.
     pub frappe_dite: Option<Instant>,
     /// Depuis quand un pseudo attend d'être écrit sur la clé.
     pub a_enregistrer: Option<Instant>,
+    /// La clé USB a refusé d'écrire, et l'utilisateur le sait.
+    echec_signale: bool,
     /// Ceux qui sont en train d'écrire, et quand ils l'ont dit.
     ecrivent: Vec<(IdMembre, Instant)>,
     billets: Vec<Billet>,
@@ -76,8 +83,9 @@ pub struct Fil {
 }
 
 impl Fil {
-    pub fn new(reseau: Reseau) -> Self {
+    pub fn new(reseau: Reseau, a_deux: bool) -> Self {
         Self {
+            a_deux,
             presents: Vec::new(),
             reseau,
             lien: Lien::Connexion,
@@ -88,6 +96,7 @@ impl Fil {
             pings: 0,
             frappe_dite: None,
             a_enregistrer: None,
+            echec_signale: false,
             ecrivent: Vec::new(),
             billets: Vec::new(),
             lecteurs: Vec::new(),
@@ -100,7 +109,8 @@ impl Fil {
     }
 
     /// Traite ce que le réseau a envoyé. Renvoie ce qui mérite de prévenir l'utilisateur, et si tout vient d'être effacé.
-    pub fn ecouter(&mut self, coffre: &mut Coffre) -> (Vec<Nouvelle>, bool) {
+    /// `rang` est sa place parmi les groupes du coffre.
+    pub fn ecouter(&mut self, coffre: &mut Coffre, rang: usize) -> (Vec<Nouvelle>, bool) {
         let evenements: Vec<_> = self.reseau.evenements.try_iter().collect();
         let (mut nouvelles, mut vide) = (Vec::new(), false);
         for evenement in evenements {
@@ -112,10 +122,10 @@ impl Fil {
                     self.lien = lien;
                     self.lien_depuis = Instant::now();
                 }
-                Evenement::Arrivee { id, cle, pseudo } => self.accueillir(coffre, id, cle, pseudo),
+                Evenement::Arrivee { id, cle, pseudo } => self.accueillir(coffre, rang, id, cle, pseudo),
                 Evenement::Depart { id } => {
                     if let Some(parti) = self.retirer(id) {
-                        self.noter(format!("{} left the group", parti.pseudo));
+                        self.noter(format!("{} left{}", parti.pseudo, if self.a_deux { "" } else { " the group" }));
                     }
                 }
                 Evenement::Rompu { id } => {
@@ -128,9 +138,29 @@ impl Fil {
                         self.alerter(format!("{} is sending too fast, some of their messages are being ignored", present.pseudo));
                     }
                 }
+                Evenement::Incompatible => {
+                    self.alerter(if self.a_deux {
+                        "The other person can't reach you. Their aparte is probably too old: you both need version 1.4 or newer".into()
+                    } else {
+                        "Someone in this group can't reach you. Their aparte is probably too old: everyone needs version 1.4 or newer".into()
+                    });
+                }
+                Evenement::Muet => {
+                    self.alerter(format!("Someone with the invite is connected but won't say who they are. They see who's online, not your messages. To shut them out, {}", if self.a_deux { "delete this chat and send a new invite" } else { "create another group" }));
+                }
+                Evenement::Intrus => {
+                    self.alerter("Someone else is using this invite. They can't read your messages, but they may have seen your name, and they can tell when you're both online. To shut them out, delete this chat and send a new invite".into());
+                }
+                Evenement::Retard { id, duree } => {
+                    if let Some(present) = self.presents.iter().find(|p| p.id == id) {
+                        let minutes = duree.as_secs().div_ceil(60);
+                        self.alerter(format!("The last message from {} took {minutes} min to get here. The relay may be holding messages back", present.pseudo));
+                    }
+                }
                 Evenement::Message { de, id, texte, reponse, chiffre } => {
-                    let Some(auteur) = self.auteur(de) else { continue };
+                    let Some(auteur) = self.auteur(de).filter(|auteur| !self.numero_pris(auteur, id)) else { continue };
                     let mut billet = Billet { numero: id, chiffre, reponse, ..Billet::new(auteur, texte.chars().take(TEXTE_MAX).collect()) };
+                    billet.carton = lire_carton(&billet.texte);
                     self.chercher_mentions(&mut billet, &coffre.contenu);
                     // Répondre à quelqu'un, c'est s'adresser à lui.
                     billet.me_vise |= reponse.is_some_and(|r| r.auteur == coffre.contenu.cle_publique && self.trouver(r, &coffre.contenu).is_some());
@@ -157,6 +187,9 @@ impl Fil {
                 }
                 Evenement::Transfert { de, id, part } => {
                     let Some(auteur) = de.map_or(Some(Auteur::Moi), |de| self.auteur(de)) else { continue };
+                    if de.is_some() && self.numero_d_image_pris(&auteur, id) {
+                        continue;
+                    }
                     let transfert = (part < 1.0).then_some(part);
                     match self.billet_image(&auteur, id) {
                         Some(billet) if billet.supprime => {}
@@ -166,7 +199,7 @@ impl Fil {
                     }
                 }
                 Evenement::Image { de, id, pixels, chiffre } => {
-                    let Some(auteur) = self.auteur(de) else { continue };
+                    let Some(auteur) = self.auteur(de).filter(|auteur| !self.numero_d_image_pris(auteur, id)) else { continue };
                     self.ecrivent.retain(|(id, _)| *id != de);
                     self.recevoir_image(auteur.clone(), id, pixels, chiffre);
                     nouvelles.extend(self.billet_image(&auteur, id).and_then(|billet| nouvelle(billet, Quoi::Image)));
@@ -228,6 +261,16 @@ impl Fil {
 
     fn auteur(&self, id: IdMembre) -> Option<Auteur> {
         self.presents.iter().find(|p| p.id == id).map(|p| Auteur::Membre { cle: p.cle, pseudo: p.pseudo.clone(), usurpe: p.usurpe })
+    }
+
+    /// Un numéro ne sert qu'une fois : le reprendre changerait ce que citent les réponses déjà données.
+    fn numero_pris(&self, auteur: &Auteur, numero: u64) -> bool {
+        self.billets.iter().any(|b| b.numero == numero && b.auteur.meme_personne(auteur))
+    }
+
+    /// Une image en route garde son numéro jusqu'à son arrivée.
+    fn numero_d_image_pris(&self, auteur: &Auteur, numero: u64) -> bool {
+        self.billets.iter().any(|b| b.numero == numero && b.transfert.is_none() && b.auteur.meme_personne(auteur))
     }
 
     fn billet(&mut self, auteur: &Auteur, numero: u64) -> Option<&mut Billet> {
@@ -331,7 +374,7 @@ impl Fil {
     /// Dire « c'est brûlé » ne suffit pas : un membre coupé du relais garde tout à l'écran jusqu'à son retour.
     fn ecrire_brulage(&mut self) {
         let texte = if self.a_bruler.is_empty() {
-            "You burned the conversation, for everyone".to_owned()
+            format!("You burned the conversation, for {}", if self.a_deux { "both of you" } else { "everyone" })
         } else {
             let noms: Vec<_> = self.a_bruler.iter().map(|(_, pseudo)| pseudo.as_str()).collect();
             format!("You burned the conversation. Not confirmed yet by {}", noms.join(", "))
@@ -341,51 +384,106 @@ impl Fil {
         }
     }
 
-    fn accueillir(&mut self, coffre: &mut Coffre, id: IdMembre, cle: [u8; 32], pseudo: String) {
+    fn accueillir(&mut self, coffre: &mut Coffre, rang: usize, id: IdMembre, cle: [u8; 32], pseudo: String) {
         let connu = self.presents.iter().position(|p| p.id == id && p.cle == cle);
-        if connu.is_some_and(|place| self.presents[place].pseudo == pseudo) {
+        if connu.is_some_and(|place| self.presents[place].annonce == pseudo) {
             return;
         }
+        let moi = coffre.contenu.cle_publique;
+        let groupe = &mut coffre.contenu.groupes[rang];
+        let surnom = Some(groupe.nom.clone()).filter(|nom| groupe.a_deux() && !nom.is_empty());
+        let mut premiere = false;
+        if let Some(duo) = &mut groupe.duo {
+            // Le réseau n'en laisse passer aucune autre : la place appartient à la première clé.
+            if cle == moi || duo.cle.is_some_and(|sienne| sienne != cle) {
+                return;
+            }
+            premiere = duo.cle.replace(cle).is_none();
+        }
+        let affiche = surnom.clone().unwrap_or_else(|| pseudo.clone());
         let usurpe = self.suspect(&coffre.contenu, &cle, &pseudo);
         self.lecteurs.retain(|(sienne, _)| *sienne != cle);
         let complet = self.lecteurs.len() >= LECTEURS_MAX;
         if cle != coffre.contenu.cle_publique && (!complet || coffre.contenu.verifie(&cle)) {
-            self.lecteurs.push((cle, pseudo.clone()));
+            self.lecteurs.push((cle, affiche.clone()));
         }
         if (complet || coffre.contenu.carnet_plein(&cle)) && !std::mem::replace(&mut self.foule_signalee, true) {
-            self.alerter("Too many strangers came through this group for aparte to remember them all. Check the addresses, or create another group".into());
+            self.alerter("Too many strangers came through for aparte to remember them all. Check the addresses, or create another group".into());
         }
         if let Some(place) = connu {
             let present = &mut self.presents[place];
-            let ancien = std::mem::replace(&mut present.pseudo, pseudo.clone());
-            present.usurpe = usurpe;
+            let ancien = std::mem::replace(&mut present.pseudo, affiche);
+            (present.annonce, present.usurpe) = (pseudo.clone(), usurpe);
             if usurpe {
                 return self.alerter(format!("{ancien} is now using the name {pseudo}, which you know with a different address. Check it before you talk to them"));
             }
-            self.noter(format!("{ancien} is now called {pseudo}"));
-            return self.retenir(coffre, cle, &pseudo);
+            let verifie = coffre.contenu.verifie(&cle);
+            self.retenir(coffre, cle, &pseudo);
+            return if verifie && !coffre.contenu.verifie(&cle) {
+                self.alerter(format!("{ancien}, whose address you verified, now goes by {pseudo}. Make sure it's still the same person, then verify that name too"));
+            } else {
+                self.noter(format!("{ancien} is now called {pseudo}"));
+            };
         }
-        if cle == coffre.contenu.cle_publique {
+        if cle == moi {
             self.alerter("Your own address just joined the group: a copy of your drive is out there, or the relay is sending your messages back to you".into());
         }
         // Après une coupure, l'ancienne connexion traîne un instant : la nouvelle la remplace.
         self.presents.retain(|p| p.id != id && p.cle != cle);
+        let arrive = if self.a_deux { "is here" } else { "joined the group" };
+        let qui = match &surnom {
+            Some(surnom) if !meme_nom(surnom, &pseudo) => format!("{surnom}, who goes by {pseudo},"),
+            _ => affiche.clone(),
+        };
         if usurpe {
-            self.alerter(format!("{pseudo} joined with a name you know, but a different address. Check it before you talk to them"));
+            self.alerter(format!("{qui} joined with a name you know, but a different address. Check it before you talk to them"));
         } else {
             let adresse = Some(Adresse::de_cle(&cle));
             let invitations: Vec<&mut Groupe> = coffre.contenu.groupes.iter_mut().filter(|g| g.inviteur == adresse).collect();
-            if invitations.is_empty() {
+            let invite = !invitations.is_empty();
+            let verifie_sous = coffre.contenu.connus.iter().find(|c| c.cle == cle && c.verifie).map(|c| c.pseudo.clone());
+            if !invite {
                 self.retenir(coffre, cle, &pseudo);
             } else {
-                invitations.into_iter().for_each(|groupe| groupe.inviteur = None);
+                for groupe in invitations {
+                    groupe.inviteur = None;
+                    // Une autre discussion avec la même personne : sa place est à elle, jamais au premier venu.
+                    if let Some(duo) = &mut groupe.duo {
+                        duo.cle = Some(cle);
+                    }
+                }
                 coffre.contenu.retenir(cle, &pseudo, Some(true));
-                self.enregistrer(coffre);
+                premiere = true;
             }
-            let preuve = if coffre.contenu.verifie(&cle) { ", address verified" } else { "" };
-            self.noter(format!("{pseudo} joined the group{preuve}"));
+            match verifie_sous {
+                // Le nom affiché reste un choix de cette personne : seule l'adresse est prouvée.
+                _ if invite => self.noter(format!("{qui} {arrive}. Their address is the one from your invite")),
+                Some(_) if coffre.contenu.verifie(&cle) => self.noter(format!("{affiche} {arrive}, address verified")),
+                Some(nom) => self.alerter(format!("{qui} {arrive}. You verified this address under another name, {nom}. Make sure it's the same person, then verify that name too")),
+                None => self.noter(format!("{qui} {arrive}")),
+            }
         }
-        self.presents.push(Present { id, cle, pseudo, usurpe });
+        self.presents.push(Present { id, cle, pseudo: affiche, annonce: pseudo, usurpe });
+        if premiere {
+            // Sans attendre : la clé USB retirée trop tôt rendrait la place à qui la prendrait ensuite.
+            self.enregistrer(coffre);
+        }
+    }
+
+    /// L'utilisateur a changé le nom qu'il donne à l'autre : ses messages déjà là le suivent.
+    pub fn renommer(&mut self, nom: &str) {
+        for present in &mut self.presents {
+            present.pseudo = nom.to_owned();
+        }
+        for (_, sien) in self.lecteurs.iter_mut().chain(&mut self.a_bruler) {
+            *sien = nom.to_owned();
+        }
+        for billet in &mut self.billets {
+            if let Auteur::Membre { pseudo, .. } = &mut billet.auteur {
+                *pseudo = nom.to_owned();
+            }
+        }
+        self.ecrire_brulage();
     }
 
     fn suspect(&self, contenu: &Contenu, cle: &[u8; 32], pseudo: &str) -> bool {
@@ -396,25 +494,39 @@ impl Fil {
 
     /// Vérifier quelqu'un peut aussi démasquer un autre présent qui porte le même nom.
     pub fn rejuger(&mut self, contenu: &Contenu, cle: [u8; 32]) {
-        for present in &mut self.presents {
-            present.usurpe = contenu.usurpe(&present.cle, &present.pseudo);
+        // Comme à l'arrivée : le carnet seul oublierait ceux qu'il n'a pas eu la place de retenir.
+        let suspects: Vec<bool> = self.presents.iter().map(|p| self.suspect(contenu, &p.cle, &p.annonce)).collect();
+        for (present, usurpe) in self.presents.iter_mut().zip(suspects) {
+            present.usurpe = usurpe;
         }
+        let present = self.presents.iter().find(|p| self.a_deux && p.cle == cle).map(|p| p.usurpe);
         for billet in &mut self.billets {
             if let Auteur::Membre { cle: sienne, pseudo, usurpe } = &mut billet.auteur && *sienne == cle {
-                *usurpe = contenu.usurpe(&cle, pseudo);
+                // À deux, le nom affiché peut être un surnom : c'est celui qu'il annonce qui compte.
+                *usurpe = present.unwrap_or_else(|| contenu.usurpe(&cle, pseudo));
             }
         }
     }
 
     fn retenir(&mut self, coffre: &mut Coffre, cle: [u8; 32], pseudo: &str) {
+        let verifie = coffre.contenu.verifie(&cle);
         if coffre.contenu.retenir(cle, pseudo, None) {
             self.a_enregistrer.get_or_insert_with(Instant::now);
+        }
+        // Un nom peut attendre un peu avant d'être écrit, pas une confiance retirée.
+        if verifie && !coffre.contenu.verifie(&cle) {
+            self.enregistrer(coffre);
         }
     }
 
     pub fn enregistrer(&mut self, coffre: &Coffre) {
-        self.a_enregistrer = None;
-        if let Err(erreur) = coffre.enregistrer() {
+        let Err(erreur) = coffre.enregistrer() else {
+            (self.a_enregistrer, self.echec_signale) = (None, false);
+            return;
+        };
+        // La place prise ou le nom reste à écrire : la clé USB peut revenir.
+        self.a_enregistrer = Some(Instant::now());
+        if !std::mem::replace(&mut self.echec_signale, true) {
             self.alerter(erreur.to_string());
         }
     }
@@ -457,6 +569,15 @@ impl Fil {
         self.ajouter(billet);
     }
 
+    /// Donne une invitation de groupe à l'autre. Elle arrive chez lui comme une carte.
+    pub fn inviter(&mut self, groupe: &str, invitation: &str) -> bool {
+        let (Some(numero), Some(present)) = (self.numeroter(), self.presents.first()) else { return false };
+        let note = format!("You invited {} to {groupe}", present.pseudo);
+        self.reseau.ordonner(Ordre::Envoyer { id: numero, texte: invitation.to_owned(), reponse: None });
+        self.noter(note);
+        true
+    }
+
     pub fn envoyer_image(&mut self, photo: Photo) {
         let Some(numero) = self.numeroter() else { return };
         self.reseau.ordonner(Ordre::Image { id: numero, jpeg: photo.jpeg });
@@ -465,13 +586,13 @@ impl Fil {
         self.limiter_images();
     }
 
-    pub fn montrer(&mut self, ui: &mut Ui, coffre: &Coffre, rang: usize, attentif: bool) -> Option<Panneau> {
+    pub fn montrer(&mut self, ui: &mut Ui, coffre: &Coffre, rang: usize, attentif: bool) -> Option<Suite> {
         self.bruler_a_l_ecran(ui);
         let contenu = &coffre.contenu;
         let duree = if ui.style().animation_time > 0.0 { 0.35 } else { 0.0 };
         let lisible = ui.ctx().animate_bool_with_time(egui::Id::unique("lisible"), attentif, duree);
         if self.billets.iter().all(|b| matches!(b.auteur, Auteur::Systeme { alerte: false })) && self.presents.is_empty() {
-            return accueil(ui, coffre, rang);
+            return self.accueil(ui, contenu, rang);
         }
 
         let (retrouve, vers_lui) = self.retrouve.map_or((None, false), |(reference, _, defiler)| (Some(reference), defiler));
@@ -506,7 +627,8 @@ impl Fil {
                         None => Citation { nom: self.nommer(&reference.auteur, contenu), texte: "a message you don't have" },
                     });
                     let haut = ui.cursor().top();
-                    let contexte = Contexte { cle, verifie, suite, lisible, citation, supprimes: (serie, restes.len()), eclat: if vise { eclat } else { 0.0 } };
+                    let (dedans, ailleurs) = billet.carton.as_ref().map_or((false, false), |carton| situer(carton, contenu));
+                    let contexte = Contexte { dedans, ailleurs, cle, verifie, suite, lisible, citation, supprimes: (serie, restes.len()), eclat: if vise { eclat } else { 0.0 } };
                     let fait = billet.peindre(ui, contexte);
                     if !matches!(fait, Clic::Aucun) {
                         clic = Some((place, fait));
@@ -530,6 +652,32 @@ impl Fil {
         self.obeir(ui, contenu, place, fait)
     }
 
+    /// Personne n'est là pour lire : l'écran attend avec l'utilisateur.
+    fn accueil(&self, ui: &mut Ui, contenu: &Contenu, rang: usize) -> Option<Suite> {
+        let groupe = &contenu.groupes[rang];
+        let nom = contenu.titre(groupe);
+        let annonce = match (&self.lien, self.a_deux) {
+            (_, false) => "No one else is here".to_owned(),
+            (Lien::Connecte, true) => format!("{nom} is offline"),
+            (Lien::Connexion, true) => "Connecting".to_owned(),
+            (Lien::Coupe { .. }, true) => "Not connected".to_owned(),
+        };
+        let dessiner = |ui: &mut Ui, cadre: Rect| {
+            if self.a_deux {
+                ecran::a_deux(ui, cadre, &contenu.cle_publique, ecran::Autre { nom: &nom, cle: groupe.correspondant(), la: false, usurpe: false }, false);
+            } else {
+                ecran::seul(ui, cadre, &contenu.cle_publique);
+            }
+            None
+        };
+        let reste = if self.a_deux { 22.0 } else { 78.0 };
+        annoncer(ui, &annonce, ENSEMBLE, reste, dessiner, |ui, place| {
+            let inviter = |ui: &mut Ui| Bouton::new("Invite someone", Genre::Principal).avec(icone::inviter()).montrer(ui).clicked();
+            let page = Lieu::InviterDans { rang, depuis_la_liste: false };
+            if self.a_deux { None } else { sous_l_annonce(ui, place, |ui| inviter(ui).then_some(Suite::Aller(page))) }
+        })
+    }
+
     /// La conversation brûlée part en fumée sous ce qui reste, qui n'apparaît qu'une fois le feu passé.
     fn bruler_a_l_ecran(&mut self, ui: &mut Ui) {
         let Some(mut brasier) = self.brasier.take().filter(|_| ui.style().animation_time > 0.0) else { return };
@@ -541,15 +689,21 @@ impl Fil {
         }
     }
 
-    fn obeir(&mut self, ui: &Ui, contenu: &Contenu, place: usize, clic: Clic) -> Option<Panneau> {
+    fn obeir(&mut self, ui: &Ui, contenu: &Contenu, place: usize, clic: Clic) -> Option<Suite> {
         let billet = &self.billets[place];
         match clic {
             Clic::Aucun => None,
-            Clic::Image(vue) => Some(Panneau::Agrandie(vue)),
+            Clic::Image(vue) => Some(Suite::Ouvrir(Panneau::Agrandie(vue))),
             Clic::Auteur => Some(match &billet.auteur {
-                Auteur::Membre { cle, pseudo, usurpe } => Panneau::membre(*cle, pseudo, *usurpe),
-                _ => Panneau::membre(contenu.cle_publique, &contenu.pseudo, false),
+                Auteur::Membre { .. } if self.a_deux => Suite::Fiche,
+                Auteur::Membre { cle, pseudo, usurpe } => Suite::Ouvrir(Panneau::membre(*cle, pseudo, *usurpe)),
+                _ => Suite::Ouvrir(Panneau::membre(contenu.cle_publique, &contenu.pseudo, false)),
             }),
+            Clic::Rejoindre => {
+                let carton = billet.carton.as_ref()?;
+                let (dedans, ailleurs) = situer(carton, contenu);
+                Some(Suite::Rejoindre { invitation: billet.texte.clone(), sur: dedans || !ailleurs })
+            }
             Clic::Citation => {
                 self.retrouve = billet.reponse.map(|reference| (reference, Instant::now(), true));
                 None
@@ -620,24 +774,26 @@ fn designe(billet: &Billet, reference: Reference, contenu: &Contenu) -> bool {
 
 fn nouvelle(billet: &Billet, quoi: Quoi) -> Option<Nouvelle> {
     let Auteur::Membre { cle, pseudo, usurpe } = &billet.auteur else { return None };
-    let apercu = Apercu { numero: billet.numero, texte: billet.texte.clone(), chiffre: billet.chiffre.clone() };
+    let texte = billet.carton.as_ref().map_or_else(|| billet.texte.clone(), |carton| Zeroizing::new(format!("Invite to {}", carton.nom)));
+    let apercu = Apercu { numero: billet.numero, texte, chiffre: billet.chiffre.clone() };
     Some(Nouvelle { de: Expediteur { cle: *cle, pseudo: pseudo.clone(), usurpe: *usurpe }, quoi, apercu })
 }
 
-fn accueil(ui: &mut Ui, coffre: &Coffre, rang: usize) -> Option<Panneau> {
-    const TEXTE: f32 = 176.0;
-    let rect = ui.max_rect();
-    let ecran = Rect::from_min_max(rect.min, pos2(rect.right(), (rect.bottom() - TEXTE).max(rect.top() + 90.0)));
-    peindre_attente(ui, ecran, &coffre.contenu.cle_publique);
-    let largeur = (rect.width() - 2.0 * BORD).min(560.0);
-    let zone = Rect::from_min_size(pos2(rect.left() + BORD, ecran.bottom() + 14.0), vec2(largeur, TEXTE - 14.0));
-    ui.scope_builder(UiBuilder::new().max_rect(zone), |ui| {
-        titre(ui, "No one else is here", 18.0);
-        paragraphe(ui, "Messages go through live and aren't stored anywhere, so you both need to be online at the same time.", GRIS);
-        ui.add_space(6.0);
-        Bouton::new("Invite someone", Genre::Principal).avec(icone::inviter()).montrer(ui).clicked().then(|| Panneau::inviter(coffre, rang))
+/// Un message qui n'est qu'une invitation de groupe devient une carte. Celle d'une discussion à deux reste du texte : elle est pour une
+/// seule personne.
+fn lire_carton(texte: &str) -> Option<Carton> {
+    let invitation = Invitation::lire(texte).ok().filter(|invitation| !invitation.a_deux)?;
+    Some(Carton {
+        nom: invitation.nom.as_deref().and_then(nettoyer_nom).unwrap_or_else(|| "Group".into()),
+        secret: invitation.secret.into(),
+        relais: invitation.relais.clone(),
     })
-    .inner
+}
+
+/// Déjà dans ce groupe ? Et passe-t-il par un relais que l'utilisateur n'emploie pas ? À relire à chaque fois : l'un et l'autre changent.
+fn situer(carton: &Carton, contenu: &Contenu) -> (bool, bool) {
+    let dedans = contenu.groupes.iter().any(|g| g.secret == *carton.secret);
+    (dedans, contenu.relais != carton.relais && contenu.groupes.iter().all(|g| g.relais != carton.relais))
 }
 
 pub fn connecter(ctx: &egui::Context, contenu: &Contenu, groupe: &Groupe) -> Reseau {
@@ -646,6 +802,7 @@ pub fn connecter(ctx: &egui::Context, contenu: &Contenu, groupe: &Groupe) -> Res
         secret: groupe.secret.into(),
         cle_privee: contenu.cle_privee.into(),
         pseudo: contenu.pseudo.clone(),
+        place: groupe.a_deux().then(|| Place { moi: contenu.cle_publique, attendu: groupe.attendu() }),
     };
     let ctx = ctx.clone();
     Reseau::demarrer(acces, move || ctx.request_repaint())

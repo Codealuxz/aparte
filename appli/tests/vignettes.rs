@@ -93,6 +93,37 @@ fn proche(pixel: &Rgb<u8>, attendu: [u8; 3]) -> bool {
     pixel.0.iter().zip(attendu).all(|(a, b)| a.abs_diff(b) < 40)
 }
 
+/// Envoyer ou voir en grand une image passe aussi par le sous-processus : elle vient souvent d'un inconnu.
+#[test]
+fn une_image_en_grand_est_recomposee_a_part() {
+    let banc = Banc::nouveau();
+    let image = reperee(2400, 1200);
+    for (nom, format) in [("photo d'été.jpg", ImageFormat::Jpeg), ("photo.png", ImageFormat::Png), ("photo.webp", ImageFormat::WebP), ("photo.gif", ImageFormat::Gif)] {
+        let octets = encoder(&image, format);
+        let chemin = banc.ecrire(nom, &octets);
+        let photo = photo::preparer(photo::Source::Fichier(chemin)).unwrap_or_else(|e| panic!("{nom} : {e}"));
+        assert_eq!(photo.pixels.resolution(), [1600, 800], "{nom}");
+        assert!(proche(&Rgb([photo.pixels[(20, 20)].r(), photo.pixels[(20, 20)].g(), photo.pixels[(20, 20)].b()]), ROUGE), "{nom}");
+        assert!(photo::relire(&photo.jpeg).is_some());
+        assert_eq!(photo::apercu(&octets, &|| false).unwrap().resolution(), [1600, 800], "{nom}");
+    }
+    let octets = encoder(&image, ImageFormat::Png);
+    assert!(photo::apercu(&octets, &|| true).is_err(), "annuler n'arrête rien");
+    // Un PNG qui annonce 20 000 pixels de large : la raison traverse, un message inventé non.
+    let mut geante = octets.clone();
+    geante[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+    let crc = crc32(&geante[12..29]);
+    geante[29..33].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(photo::apercu(&geante, &|| false).unwrap_err(), "This image is too large.");
+    for mauvais in [&octets[..500], b"bonjour", b""] {
+        assert!(photo::apercu(mauvais, &|| false).unwrap_err().starts_with("Can't read this image"));
+    }
+}
+
+fn crc32(octets: &[u8]) -> u32 {
+    !octets.iter().fold(!0u32, |crc, octet| (0..8).fold(crc ^ u32::from(*octet), |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }))
+}
+
 const ROUGE: [u8; 3] = [220, 30, 30];
 const BLEU: [u8; 3] = [30, 60, 200];
 

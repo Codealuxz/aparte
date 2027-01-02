@@ -2,6 +2,7 @@
 //! en ligne), et s'efface au bout d'une minute, au verrouillage ou à la fermeture.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arboard::Clipboard;
@@ -9,10 +10,15 @@ use zeroize::Zeroizing;
 
 const DUREE: Duration = Duration::from_secs(60);
 
+/// Les tests copient à blanc : le presse-papiers de la machine reste à son propriétaire.
+pub static A_BLANC: AtomicBool = AtomicBool::new(false);
 static DEPOT: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
 
 pub fn copier_un_moment(texte: String) -> bool {
     let texte = Zeroizing::new(texte);
+    if A_BLANC.load(Ordering::Relaxed) {
+        return true;
+    }
     let Ok(mut presse) = Clipboard::new() else { return false };
     let depot = presse.set();
     #[cfg(target_os = "macos")]

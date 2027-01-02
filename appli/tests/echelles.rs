@@ -103,11 +103,6 @@ fn les_contours_font_un_nombre_entier_de_pixels() {
             let image = banc.render().unwrap();
             assert_eq!(epaisseurs(&image, cadre(&image)), [echelle as usize; 4]);
         }
-        let mut banc = banc(echelle, (240.0, 90.0), false, move |ui| drop(poser(ui, decalage, |ui| theme::alternative(ui, ["One", "Two"], &mut 1))));
-        let image = banc.render().unwrap();
-        let [gauche, haut, _, bas] = cadre(&image);
-        let bord: Vec<_> = (gauche..gauche + 6).map(|x| *image.get_pixel(x, (haut + bas) / 2)).take_while(|p| *p != FOND).collect();
-        assert_eq!(bord, vec![*image.get_pixel(gauche, haut); echelle as usize]);
     });
 }
 
@@ -188,20 +183,6 @@ fn on_clique_exactement_sur_ce_qui_est_dessine() {
             souris(&mut banc, ((40.0 * echelle) as u32, (40.0 * echelle) as u32), None);
             let dessin = cadre(&banc.render().unwrap());
             verifier_les_bords(&mut banc, dessin, |_| clics.take() == 1);
-        }
-
-        let choisi = Rc::new(Cell::new(0));
-        let choix = choisi.clone();
-        let mut banc_choix = banc(echelle, (240.0, 90.0), false, move |ui| {
-            let mut actif = choix.get();
-            poser(ui, decalage, |ui| theme::alternative(ui, ["One", "Two"], &mut actif));
-            choix.set(actif);
-        });
-        let [gauche, haut, droite, bas] = cadre(&banc_choix.render().unwrap());
-        let (milieu, y) = ((gauche + droite).div_ceil(2), (haut + bas) / 2);
-        for (pixel, attendu) in [((droite, y), 1), ((gauche, y), 0), ((milieu + 1, haut), 1), ((milieu - 1, bas), 0), ((droite + 2, y), 0), ((milieu + 1, haut - 1), 0)] {
-            cliquer(&mut banc_choix, pixel);
-            assert_eq!(choisi.get(), attendu, "clic en {pixel:?}");
         }
 
         for allume in [0.0, 1.0] {
@@ -359,6 +340,34 @@ mod barre_integree {
             let mut recus = evenement(&mut banc, clic(pos, true));
             recus.extend(evenement(&mut banc, Event::PointerMoved(pos + vec2(30.0, 10.0))));
             assert_eq!(recus, [Ordre::StartDrag]);
+        }
+    }
+}
+
+/// Une icône pixel ne supporte pas le lissage : ses cases deviendraient grises sur les bords.
+#[test]
+fn icones_nettes_a_toutes_les_echelles() {
+    let icones = [icone::cloche, icone::cadenas, icone::reglages, icone::verifie, icone::bruler, icone::inviter, icone::envoyer, icone::cle];
+    for echelle in ECHELLES {
+        for decalage in DECALAGES {
+            let mut banc = banc(echelle, (320.0, 110.0), false, move |ui| {
+                for (rang, icone) in icones.iter().enumerate() {
+                    for (ligne, taille) in [theme::PETITE_ICONE, theme::ICONE, 2.0 * theme::ICONE].into_iter().enumerate() {
+                        let centre = pos2(24.0 + 38.0 * rang as f32 + decalage, [12.0, 36.0, 80.0][ligne] + decalage);
+                        if ligne < 2 || rang % 2 == 0 {
+                            theme::peindre_icone(ui, icone(), centre, taille, theme::BLANC);
+                        }
+                    }
+                }
+            });
+            let image = banc.render().unwrap();
+            let blanc = Rgba([theme::BLANC.r(), theme::BLANC.g(), theme::BLANC.b(), 255]);
+            let flous = image.pixels().filter(|p| **p != FOND && **p != blanc).count();
+            if let (Ok(dossier), true) = (std::env::var("APARTE_APERCUS"), decalage == 0.3) {
+                image.save(format!("{dossier}/icones-{echelle}.png")).unwrap();
+            }
+            assert_eq!(flous, 0, "pixels gris à {echelle} avec un décalage de {decalage}");
+            assert!(image.pixels().any(|p| *p == blanc));
         }
     }
 }

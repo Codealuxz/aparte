@@ -8,6 +8,9 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::pseudo::{PSEUDO_MAX, TOUS};
 
+/// Au-delà, ce n'est plus un message mais de quoi figer l'appli.
+const MENTIONS_MAX: usize = 50;
+
 #[derive(Debug, PartialEq)]
 pub struct Mention {
     pub place: Range<usize>,
@@ -22,7 +25,7 @@ pub fn trouver(texte: &str, noms: &[&str]) -> Vec<Mention> {
     // Le plus long d'abord : « @Jean Luc » ne vise pas « Jean ».
     connus.sort_by_key(|(_, _, longueur)| std::cmp::Reverse(*longueur));
     let mut mentions: Vec<Mention> = Vec::new();
-    for (debut, _) in texte.match_indices('@') {
+    for (debut, _) in texte.match_indices('@').take(MENTIONS_MAX) {
         if !detachee(&texte[..debut]) || mentions.last().is_some_and(|m| debut < m.place.end) {
             continue;
         }
@@ -89,6 +92,7 @@ mod tests {
         ] {
             assert_eq!(vus(texte, &noms), attendu.into_iter().map(|(t, r)| (t.to_owned(), r)).collect::<Vec<_>>(), "{texte}");
         }
+        assert!(vus(&format!("{}@Jean", "@ ".repeat(MENTIONS_MAX)), &noms).is_empty(), "sans limite");
         for rien in ["", "@", "@ Élise", "moi@elise.fr", "@Élisette", "@inconnu", "@everyones", "Élise"] {
             assert!(vus(rien, &noms).is_empty(), "{rien}");
         }

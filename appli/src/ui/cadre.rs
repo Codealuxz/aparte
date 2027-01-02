@@ -7,7 +7,9 @@ use eframe::egui::{
     WidgetInfo, pos2, vec2,
 };
 
+use super::accueil::CREUX;
 use super::billet::BORD;
+use super::matrice::{peindre_empreinte, peindre_signe};
 use super::theme::*;
 
 pub const LARGEUR_COTE: f32 = 224.0;
@@ -42,13 +44,17 @@ pub fn bandeau<R>(ui: &mut Ui, contenu: impl FnOnce(&mut Ui) -> R) -> R {
     sans_trait(Panel::top("bandeau").exact_size(HAUTEUR_BANDEAU)).show(ui, montrer).inner
 }
 
+/// La marge de gauche d'une page, selon sa largeur.
+pub fn bord(largeur: f32) -> f32 {
+    if largeur < LARGEUR_ETROITE { 14.0 } else { 22.0 }
+}
+
 /// Le titre de la page et ses boutons. Le contenu reçoit la place entre les deux marges.
 pub fn entete<R>(ui: &mut Ui, contenu: impl FnOnce(&mut Ui, Rect) -> R) -> R {
     let montrer = |ui: &mut Ui| {
         let rect = ui.max_rect();
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, trait_net(ui.ctx(), TRAIT));
-        let marge = if rect.width() < LARGEUR_ETROITE { 14.0 } else { 22.0 };
-        let place = Rect::from_min_max(pos2(rect.left() + marge, rect.top()), pos2(rect.right() - 12.0, rect.bottom() - 1.0));
+        let place = Rect::from_min_max(pos2(rect.left() + bord(rect.width()), rect.top()), pos2(rect.right() - 12.0, rect.bottom() - 1.0));
         contenu(ui, place)
     };
     sans_trait(Panel::top("entete").exact_size(HAUTEUR_ENTETE)).show(ui, montrer).inner
@@ -83,9 +89,9 @@ pub fn ligne_menu(ui: &mut Ui, source: ImageSource<'static>, nom: &str, ouverte:
     let survol = ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus());
     fond_de_ligne(ui, rect, reponse.id, ouverte, survol);
     let encre = if ouverte { BLANC } else { GRIS.lerp_to_gamma(BLANC, survol) };
-    peindre_icone(ui, source, pos2(rect.left() + BORD + 8.0, rect.center().y), 17.0, encre);
+    peindre_icone(ui, source, pos2(rect.left() + BORD + ICONE / 2.0 - 2.0, rect.center().y), ICONE, encre);
     let compte = ui.painter().text(pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, droite, mono(12.5), GRIS);
-    let gauche = rect.left() + BORD + 27.0;
+    let gauche = rect.left() + BORD + ICONE + 8.0;
     ecrire_ligne(ui, pos2(gauche, rect.center().y), Align2::LEFT_CENTER, nom, if ouverte { gras(14.0) } else { mono(14.0) }, encre, compte.left() - gauche - 8.0);
     reponse.widget_info(|| WidgetInfo::selected(Role::Tab, true, ouverte, if droite.is_empty() { nom.to_owned() } else { format!("{nom}, {droite}") }));
     reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
@@ -100,43 +106,80 @@ pub fn fond_de_ligne(ui: &Ui, rect: Rect, id: Id, ouverte: bool, survol: f32) {
     }
 }
 
+#[derive(Default)]
 pub struct Onglet {
     pub nom: String,
     pub icone: Option<ImageSource<'static>>,
+    /// Le signe d'une personne, à la place de l'icône.
+    pub signe: Option<Signe>,
+    pub verifie: bool,
+    /// Blanc même quand il n'est pas ouvert.
+    pub vif: bool,
+    /// Un trait le sépare de celui d'avant.
+    pub separe: bool,
     /// Messages en attente, puis pings.
     pub attend: (usize, usize),
     /// Un nombre discret après le nom.
     pub droite: String,
 }
 
+#[derive(Clone, Copy)]
+pub enum Signe {
+    De([u8; 32], Color32),
+    /// Personne n'a encore pris la place.
+    Libre,
+}
+
+impl Signe {
+    pub fn peindre(self, ui: &Ui, origine: Pos2, cote: f32) {
+        match self {
+            Self::De(cle, couleur) => peindre_empreinte(ui.painter(), origine, cote, &cle, couleur),
+            Self::Libre => peindre_signe(ui.painter(), origine, cote, |_, _| false, BLANC, CREUX),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Noms {
     Tous,
+    Aucun,
     /// Seul l'onglet ouvert dit son nom, les autres gardent leur icône.
     Ouvert,
 }
 
 /// Une rangée d'onglets, avec un trait blanc qui glisse sous celui qui est ouvert. Renvoie celui qu'on choisit.
 pub fn onglets(ui: &mut Ui, cle: &str, liste: &[Onglet], ouvert: usize, noms: Noms) -> Option<usize> {
-    const ICONE: f32 = 18.0;
     const ECART: f32 = 8.0;
+    const SIGNE: f32 = 20.0;
+    const BADGE: f32 = PETITE_ICONE + 6.0;
+    const SEPARATION: f32 = 17.0;
+    const NOM_MAX: f32 = 150.0;
     let hauteur = ui.max_rect().height();
     let marge = if noms == Noms::Tous { 14.0 } else { 12.0 };
     let (mut choisi, mut dessous) = (None, None);
     ui.spacing_mut().item_spacing.x = 0.0;
     for (rang, onglet) in liste.iter().enumerate() {
         let actif = rang == ouvert;
-        let nomme = noms == Noms::Tous || actif;
-        let galley = ui.painter().layout_no_wrap(onglet.nom.clone(), if actif { gras(14.0) } else { mono(14.0) }, BLANC);
+        let nomme = noms == Noms::Tous || noms == Noms::Ouvert && actif;
+        let mut nom = egui::text::LayoutJob::simple_singleline(onglet.nom.clone(), if actif || onglet.attend.0 > 0 && cle == "fils" { gras(14.0) } else { mono(14.0) }, BLANC);
+        nom.wrap = egui::text::TextWrapping::truncate_at_width(NOM_MAX);
+        let galley = ui.painter().layout_job(nom);
         let discret = ui.painter().layout_no_wrap(onglet.droite.clone(), mono(12.5), GRIS);
-        let place_icone = if onglet.icone.is_some() { ICONE + if nomme { ECART } else { 0.0 } } else { 0.0 };
-        let place_nom = if nomme { galley.size().x } else { 0.0 };
+        let dessin = if onglet.signe.is_some() { SIGNE } else if onglet.icone.is_some() { ICONE } else { 0.0 };
+        let place_icone = if dessin > 0.0 && nomme { dessin + ECART } else { dessin };
+        let place_nom = if nomme { galley.size().x + if onglet.verifie { BADGE } else { 0.0 } } else { 0.0 };
         let place_discret = if onglet.droite.is_empty() { 0.0 } else { discret.size().x + ECART };
         let largeur = marge * 2.0 + place_icone + place_nom + place_discret + largeur_compte(ui, onglet.attend);
+        if onglet.separe {
+            let (trait_, _) = ui.allocate_exact_size(vec2(SEPARATION, hauteur), Sense::hover());
+            ui.painter().vline(trait_.center().x, trait_.center().y - 9.0..=trait_.center().y + 9.0, trait_net(ui.ctx(), TRAIT));
+        }
         let (rect, reponse) = ui.allocate_exact_size(vec2(largeur, hauteur), Sense::click());
         let survol = ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus());
-        let encre = if actif { BLANC } else { GRIS.lerp_to_gamma(BLANC, survol) };
-        if let Some(source) = &onglet.icone {
+        let encre = if actif || onglet.vif { BLANC } else { GRIS.lerp_to_gamma(BLANC, survol) };
+        if let Some(signe) = onglet.signe {
+            signe.peindre(ui, pos2(rect.left() + marge, rect.center().y - SIGNE / 2.0), SIGNE);
+        } else if let Some(source) = &onglet.icone {
             peindre_icone(ui, source.clone(), pos2(rect.left() + marge + ICONE / 2.0, rect.center().y), ICONE, encre);
         }
         let ecrire = |x: f32, galley: std::sync::Arc<egui::Galley>, encre| {
@@ -146,6 +189,9 @@ pub fn onglets(ui: &mut Ui, cle: &str, liste: &[Onglet], ouvert: usize, noms: No
         let gauche = rect.left() + marge + place_icone;
         if nomme {
             ecrire(gauche, galley, encre);
+            if onglet.verifie {
+                peindre_icone(ui, icone::verifie(), pos2(gauche + place_nom - PETITE_ICONE / 2.0, rect.center().y), PETITE_ICONE, encre);
+            }
         }
         if !onglet.droite.is_empty() {
             ecrire(gauche + place_nom + ECART, discret, GRIS);
@@ -154,15 +200,8 @@ pub fn onglets(ui: &mut Ui, cle: &str, liste: &[Onglet], ouvert: usize, noms: No
         if reponse.has_focus() {
             cerner(ui, rect.shrink2(vec2(4.0, 8.0)));
         }
-        let etat = match onglet.attend.0 {
-            0 if onglet.droite.is_empty() => onglet.nom.clone(),
-            0 => format!("{}, {}", onglet.nom, onglet.droite),
-            non_lus => format!("{}, {non_lus} unread{}", onglet.nom, match onglet.attend.1 {
-                0 => String::new(),
-                1 => ", 1 ping".to_owned(),
-                pings => format!(", {pings} pings"),
-            }),
-        };
+        let droite = if onglet.droite.is_empty() { String::new() } else { format!(", {}", onglet.droite) };
+        let etat = format!("{}{droite}{}", onglet.nom, dire_attente(onglet.attend));
         reponse.widget_info(|| WidgetInfo::selected(Role::Tab, true, actif, &etat));
         if actif {
             dessous = Some(rect);
@@ -207,6 +246,16 @@ pub fn rangee(ui: &mut Ui, cle: &str, liste: &[Onglet], ouvert: usize) -> Option
         choisi
     };
     defilement.show(&mut calque, montrer).inner
+}
+
+/// Ce qui attend, en toutes lettres, à la suite d'un nom.
+pub fn dire_attente((non_lus, pings): (usize, usize)) -> String {
+    match (non_lus, pings) {
+        (0, _) => String::new(),
+        (n, 0) => format!(", {n} unread"),
+        (n, 1) => format!(", {n} unread, 1 ping"),
+        (n, p) => format!(", {n} unread, {p} pings"),
+    }
 }
 
 fn ecrire_compte(non_lus: usize, pings: usize) -> String {

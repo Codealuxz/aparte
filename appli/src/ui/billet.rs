@@ -20,8 +20,10 @@ pub const BORD: f32 = 20.0;
 const IMAGE_MAX: Vec2 = vec2(360.0, 280.0);
 const IMAGE_ATTENDUE: Vec2 = vec2(200.0, 112.0);
 const LARGEUR_TEXTE: f32 = 680.0;
-const BADGE: f32 = 15.0;
-const OUTIL: f32 = 28.0;
+const BADGE: f32 = PETITE_ICONE;
+const BROUILLE: &str = "Hidden message";
+const OUTIL: f32 = 30.0;
+const CARTON: Vec2 = vec2(420.0, 64.0);
 /// Fond des messages qui te visent, et de celui que tu viens de retrouver.
 const VISE: Color32 = Color32::from_rgb(0x17, 0x17, 0x17);
 
@@ -50,6 +52,13 @@ impl Auteur {
     }
 }
 
+/// Une invitation de groupe reçue dans une discussion. Le texte du billet la contient.
+pub struct Carton {
+    pub nom: String,
+    pub secret: Zeroizing<[u8; 32]>,
+    pub relais: String,
+}
+
 pub struct Billet {
     pub numero: u64,
     pub auteur: Auteur,
@@ -65,6 +74,7 @@ pub struct Billet {
     /// Part de l'image déjà passée, tant que le transfert dure.
     pub transfert: Option<f32>,
     pub reponse: Option<Reference>,
+    pub carton: Option<Carton>,
     pub mentions: Vec<Range<usize>>,
     pub me_vise: bool,
     pub supprime: bool,
@@ -79,6 +89,7 @@ pub enum Clic {
     Citation,
     Repondre,
     Supprimer,
+    Rejoindre,
 }
 
 /// Le message auquel un billet répond, tel qu'il est ici.
@@ -99,6 +110,10 @@ pub struct Contexte<'a> {
     pub supprimes: (usize, usize),
     /// De 1 à 0 après un clic sur la citation qui mène ici.
     pub eclat: f32,
+    /// Déjà dans le groupe de cette invitation.
+    pub dedans: bool,
+    /// Elle passe par un relais que l'utilisateur n'emploie pas.
+    pub ailleurs: bool,
 }
 
 /// Le signe de chacun tient dans une marge étroite, son pseudo et ses messages s'alignent juste après.
@@ -129,6 +144,7 @@ impl Billet {
             image: None,
             transfert: None,
             reponse: None,
+            carton: None,
             mentions: Vec::new(),
             me_vise: false,
             supprime: false,
@@ -149,15 +165,16 @@ impl Billet {
         self.texte.zeroize();
         self.chiffre.zeroize();
         self.mentions.clear();
-        (self.image, self.transfert, self.reponse) = (None, None, None);
+        (self.image, self.transfert, self.reponse, self.carton) = (None, None, None, None);
         (self.me_vise, self.supprime) = (false, true);
     }
 
     pub fn resume(&self) -> &str {
-        match (self.supprime, self.est_image) {
-            (true, _) => "Message deleted",
-            (false, true) => "Image",
-            (false, false) => &self.texte,
+        match (self.supprime, self.est_image, &self.carton) {
+            (true, ..) => "Message deleted",
+            (_, true, _) => "Image",
+            (_, _, Some(_)) => "Group invite",
+            _ => &self.texte,
         }
     }
 
@@ -177,7 +194,7 @@ impl Billet {
     pub fn peindre(&self, ui: &mut Ui, contexte: Contexte<'_>) -> Clic {
         const PLACE_SUIVI: f32 = 108.0;
         const CITATION: f32 = 24.0;
-        let Contexte { cle, verifie, suite, lisible, citation, supprimes, eclat } = contexte;
+        let Contexte { cle, verifie, suite, lisible, citation, supprimes, eclat, dedans, ailleurs } = contexte;
         let largeur = ui.available_width();
         let etroit = largeur + BORD < 520.0;
         let marge = Marge::pour(largeur + BORD);
@@ -187,7 +204,11 @@ impl Billet {
             Auteur::Membre { usurpe, .. } => (if *usurpe { ROUGE } else { BLANC }, BLANC),
             Auteur::Moi => (SIEN, SIEN),
         };
-        let texte = if self.supprime { supprimes_en_toutes_lettres(supprimes.0) } else { self.texte.to_string() };
+        let texte = match &self.carton {
+            _ if self.supprime => supprimes_en_toutes_lettres(supprimes.0),
+            Some(carton) => format!("Invite to {}", carton.nom),
+            None => self.texte.to_string(),
+        };
         let texte = Zeroizing::new(texte);
         let place_suivi = if etroit { 0.0 } else { PLACE_SUIVI };
         let retrait = if self.supprime { 22.0 } else { 0.0 };
@@ -197,7 +218,13 @@ impl Billet {
             Some(vue) => Some(vue.ajuster(IMAGE_MAX.min(vec2(place_texte, IMAGE_MAX.y)))),
             None => self.transfert.map(|_| IMAGE_ATTENDUE),
         };
-        let corps = cadre_image.map_or(galley.size().y, |taille| taille.y + 8.0);
+        // Le bouton passe sous le nom quand il n'y a pas la place des deux.
+        let carton = self.carton.as_ref().map(|carton| (carton, if place_texte < 330.0 { CARTON.y + 46.0 } else { CARTON.y }));
+        let corps = match (cadre_image, &carton) {
+            (Some(taille), _) => taille.y + 8.0,
+            (None, Some((_, hauteur))) => hauteur + 8.0,
+            _ => galley.size().y,
+        };
         let haut = if suite { 2.0 } else { 14.0 };
         let entete = if suite || systeme { 0.0 } else { 22.0 };
         let cite = if citation.is_some() && !self.supprime { CITATION } else { 0.0 };
@@ -241,11 +268,12 @@ impl Billet {
             };
             match (&self.image, image) {
                 _ if self.supprime => {
-                    peindre_icone(ui, icone::fermer(), pos2(gauche + 6.0, origine.y + 11.0), 13.0, GRIS);
+                    peindre_icone(ui, icone::fermer(), pos2(gauche + 6.0, origine.y + 11.0), PETITE_ICONE, GRIS);
                     ui.painter().galley(origine, galley, GRIS);
                 }
                 (Some(vue), Some(cadre)) => vue.peindre(ui.painter(), cadre, part, &self.chiffre),
                 (None, Some(cadre)) => peindre_reception(ui, reponse.id, cadre, self.transfert.unwrap_or_default()),
+                _ if carton.is_some() => {}
                 _ => peindre_message(ui.painter(), origine, &galley, &self.chiffre, part, couleur, GRIS),
             }
             if moi && !survole {
@@ -254,7 +282,7 @@ impl Billet {
                 let coche = if recu { 17.0 } else { 0.0 };
                 let suivi = ui.painter().text(place + vec2(if etroit { coche } else { 0.0 }, 0.0), ancrage, self.suivi(supprimes.1), mono(12.0), GRIS);
                 if recu {
-                    peindre_icone(ui, icone::valider(), pos2(suivi.left() - 10.0, suivi.center().y), 13.0, GRIS);
+                    peindre_icone(ui, icone::valider(), pos2(suivi.left() - 10.0, suivi.center().y), PETITE_ICONE, GRIS);
                 }
             }
         }
@@ -264,6 +292,12 @@ impl Billet {
             let zone = Rect::from_min_size(pos2(gauche, origine.y - cite), vec2(place_texte, cite - 4.0));
             if peindre_citation(ui, reponse.id, zone, &citation, lisible, &self.chiffre) {
                 clic = Clic::Citation;
+            }
+        }
+        if let Some((carton, hauteur)) = carton {
+            let cadre = Rect::from_min_size(origine + vec2(0.0, 4.0), vec2(place_texte.min(CARTON.x), hauteur));
+            if carton.peindre(ui, cadre, lisible, &self.chiffre, dedans, ailleurs) {
+                clic = Clic::Rejoindre;
             }
         }
         if let Some(nom) = place_nom {
@@ -284,7 +318,8 @@ impl Billet {
                 clic = Clic::Image(vue.clone());
             }
         }
-        reponse.widget_info(|| WidgetInfo::labeled(Role::Label, true, texte.as_str()));
+        // Un lecteur d'écran, ou un programme qui se fait passer pour lui, ne lit pas non plus ce qui est brouillé à l'écran.
+        reponse.widget_info(|| WidgetInfo::labeled(Role::Label, true, if systeme || lisible > 0.5 { texte.as_str() } else { BROUILLE }));
         if !systeme && !self.supprime {
             let outils = self.outils(ui, &reponse, bloc, survole, origine.y - cite);
             clic = self.menu(reponse).or(outils).unwrap_or(clic);
@@ -323,7 +358,7 @@ impl Billet {
 
     fn actions(&self) -> impl Iterator<Item = (&'static str, ImageSource<'static>, Genre)> {
         let supprimer = if self.auteur == Auteur::Moi { "Delete for everyone" } else { "Delete for me" };
-        let copiable = !self.est_image;
+        let copiable = !self.est_image && self.carton.is_none();
         [
             Some(("Reply", icone::repondre(), Genre::Discret)),
             copiable.then(|| ("Copy", icone::copier(), Genre::Discret)),
@@ -363,7 +398,7 @@ impl Billet {
             let survol = adoucir(ui.ctx().animate_bool(outil.id.with("survol"), outil.hovered() || outil.has_focus()));
             let (encre, fond) = if genre == Genre::Danger { (ROUGE, ROUGE) } else { (BLANC, BLANC) };
             ui.painter().rect_filled(case.with_max_x(case.left() + OUTIL * survol), 0.0, fond);
-            peindre_icone(ui, source, case.center(), 15.0, encre.lerp_to_gamma(NOIR, survol));
+            peindre_icone(ui, source, case.center(), ICONE, encre.lerp_to_gamma(NOIR, survol));
             if outil.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(libelle).clicked() {
                 choisi = self.agir(libelle);
             }
@@ -385,6 +420,35 @@ impl Billet {
     }
 }
 
+impl Carton {
+    /// Renvoie vrai quand on veut entrer dans le groupe, ou l'ouvrir si on y est déjà.
+    fn peindre(&self, ui: &mut Ui, cadre: Rect, lisible: f32, chiffre: &[u8], dedans: bool, ailleurs: bool) -> bool {
+        const MARGE: f32 = 12.0;
+        ui.painter().rect_stroke(cadre, 0.0, trait_net(ui.ctx(), GRIS), StrokeKind::Inside);
+        let bouton = if dedans { Bouton::new("Open", Genre::Discret).encadre() } else { Bouton::new("Join group", Genre::Principal) };
+        let dessous = cadre.height() > CARTON.y;
+        let place = if dessous { Rect::from_min_max(cadre.left_bottom() + vec2(MARGE, -52.0), cadre.max - vec2(MARGE, MARGE)) } else { cadre.shrink(MARGE) };
+        let disposition = egui::Layout::right_to_left(egui::Align::Center);
+        let bouton = if dessous { bouton.large() } else { bouton };
+        let appuye = ui.scope_builder(egui::UiBuilder::new().id_salt(("carton", ui.next_auto_id())).max_rect(place).layout(disposition), |ui| bouton.montrer(ui)).inner;
+        let ligne = cadre.top() + CARTON.y / 2.0;
+        peindre_icone(ui, icone::groupe(), pos2(cadre.left() + MARGE + ICONE / 2.0, ligne), ICONE, BLANC);
+        let gauche = cadre.left() + MARGE + ICONE + 12.0;
+        let largeur = if dessous { cadre.right() - MARGE } else { appuye.rect.left() - 12.0 } - gauche;
+        let mut nom = LayoutJob::simple_singleline(self.nom.clone(), gras(14.5), BLANC);
+        nom.wrap = egui::text::TextWrapping::truncate_at_width(largeur);
+        let nom = ui.painter().layout_job(nom);
+        peindre_message(ui.painter(), pos2(gauche, ligne - 2.0 - nom.size().y), &nom, chiffre, lisible, BLANC, GRIS);
+        let detail = match (dedans, ailleurs) {
+            (true, _) => "You're in this group".to_owned(),
+            (_, true) => format!("Group invite, through {}", self.relais.trim_start_matches("wss://").trim_start_matches("ws://")),
+            _ => "Group invite".to_owned(),
+        };
+        ecrire_ligne(ui, pos2(gauche, ligne + 2.0), Align2::LEFT_TOP, &detail, mono(12.5), GRIS, largeur);
+        appuye.clicked()
+    }
+}
+
 fn supprimes_en_toutes_lettres(combien: usize) -> String {
     if combien > 1 { format!("{combien} messages deleted") } else { "Message deleted".to_owned() }
 }
@@ -392,7 +456,7 @@ fn supprimes_en_toutes_lettres(combien: usize) -> String {
 /// Le message cité, sur une ligne. Renvoie vrai quand on clique dessus pour le retrouver.
 fn peindre_citation(ui: &Ui, id: egui::Id, zone: Rect, citation: &Citation<'_>, lisible: f32, chiffre: &[u8]) -> bool {
     let lien = ui.interact(zone, id.with("citation"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("In reply to {}: {}", citation.nom, citation.texte)));
+    lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("In reply to {}: {}", citation.nom, if lisible > 0.5 { citation.texte } else { BROUILLE })));
     if ui.is_rect_visible(zone) {
         let encre = GRIS.lerp_to_gamma(BLANC, ui.ctx().animate_bool(lien.id.with("teinte"), lien.hovered() || lien.has_focus()));
         ui.painter().rect_filled(zone.with_max_x(zone.left() + 2.0), 0.0, encre);

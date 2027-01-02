@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use aparte::adresse::Adresse;
 use aparte::coffre::{Coffre, Contenu};
 use aparte::reseau::{Evenement, Ordre, Reseau};
+use aparte::salon::RELAIS_PAR_DEFAUT;
 use aparte::ui::Ecran;
-use aparte::ui::conversation::Conversation;
+use aparte::vignette::indiquer_executable;
 use commun::*;
 use eframe::egui::{ColorImage, Event, Key};
 use egui_kittest::kittest::Queryable;
@@ -31,6 +32,11 @@ fn avancer(banc: &mut Banc, duree: Duration) {
 
 fn suite(banc: &mut Banc) {
     banc.get_by_label("Continue").click();
+    banc.run_steps(3);
+}
+
+fn finir(banc: &mut Banc) {
+    banc.get_by_label("Set up drive").click();
     banc.run_steps(3);
 }
 
@@ -55,37 +61,32 @@ fn preparer_la_cle_puis_la_rouvrir() {
     banc.key_press(Key::Enter);
     banc.run_steps(3);
     taper(&mut banc, "Same passcode again", "pluie tambour 43");
-    suite(&mut banc);
+    finir(&mut banc);
     banc.get_by_label("The two passcodes don't match.");
-    remplacer(&mut banc, "Same passcode again", CODE);
-    suite(&mut banc);
-    avancer(&mut banc, Duration::from_millis(300));
-    apercu(&mut banc, "03-creation-salon");
-    banc.key_press(Key::Enter);
-    banc.run_steps(3);
     // Un code modifié après coup doit être confirmé de nouveau.
     banc.get_by_label("Edit: Passcode").click();
     banc.run_steps(3);
     remplacer(&mut banc, "Passcode", "canal portail lumiere");
     suite(&mut banc);
-    suite(&mut banc);
+    remplacer(&mut banc, "Same passcode again", CODE);
+    finir(&mut banc);
     banc.get_by_label("The two passcodes don't match.");
     banc.get_by_label("Edit: Passcode").click();
     banc.run_steps(3);
     remplacer(&mut banc, "Passcode", CODE);
-    for _ in 0..3 {
-        suite(&mut banc);
-    }
-    // Un relais local fermé : le test ne sort jamais de la machine.
-    remplacer(&mut banc, "Relay server", "ws://127.0.0.1:9");
+    suite(&mut banc);
+    remplacer(&mut banc, "Same passcode again", CODE);
+    avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "03-creation-remplie");
     assert!(!dossier.path().join("coffre.aparte").exists());
-    banc.get_by_label("Set up drive").click();
+    finir(&mut banc);
     avancer(&mut banc, Duration::from_millis(120));
     apercu(&mut banc, "03-creation-calcul");
     jusqua(&mut banc, |b| matches!(b.state().ecran, Ecran::Conversation(_)));
-    jusqua(&mut banc, |b| b.query_by_label_contains("The relay isn't responding").is_some());
-    apercu(&mut banc, "04-relais-absent");
+    banc.get_by_label("No one else is here yet");
+    assert!(relire(dossier.path()).groupes.is_empty(), "une clé neuve ne parle encore à personne");
+    avancer(&mut banc, Duration::from_millis(600));
+    apercu(&mut banc, "04-cle-neuve");
     banc.get_by_label("Lock").click();
     jusqua(&mut banc, |b| matches!(b.state().ecran, Ecran::Deverrouillage(_)));
     avancer(&mut banc, Duration::from_millis(1100));
@@ -140,7 +141,7 @@ fn discuter_brouiller_bruler() {
     banc.get_by_label("Invite").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "14-inviter");
-    banc.key_press(Key::Escape);
+    banc.get_by_label("Back").click();
     avancer(&mut banc, Duration::from_millis(200));
     banc.get_by_label("Burn").hover();
     avancer(&mut banc, Duration::from_millis(900));
@@ -222,6 +223,49 @@ fn reglages() {
 }
 
 #[test]
+fn relais_des_prochaines_discussions() {
+    let dossier = tempfile::tempdir().unwrap();
+    let (mut banc, _evenements, _ordres) = converser(dossier.path(), 980.0, 720.0);
+    let garde = || Coffre::ouvrir(&dossier.path().join("coffre.aparte"), CODE).unwrap().contenu;
+    let (ancien, du_groupe) = (garde().relais.clone(), garde().groupes[0].relais.clone());
+    banc.get_by_label("Settings").click();
+    banc.run_steps(3);
+    banc.get_by_label("About").click();
+    avancer(&mut banc, Duration::from_millis(400));
+    remplacer(&mut banc, "Relay server", "ws://relais.exemple.fr");
+    banc.get_by_label("Save").click();
+    banc.run_steps(3);
+    banc.get_by_label("Outside your local network, the relay address has to start with wss://");
+    apercu(&mut banc, "17-reglages-relais-refuse");
+    assert_eq!(garde().relais, ancien);
+
+    remplacer(&mut banc, "Relay server", " wss://relais.exemple.fr/ ");
+    banc.get_by_label("Save").click();
+    banc.run_steps(3);
+    banc.get_by_label("Relay changed for your next chats.");
+    apercu(&mut banc, "17-reglages-relais");
+    assert_eq!(garde().relais, "wss://relais.exemple.fr");
+    assert_eq!(garde().groupes[0].relais, du_groupe, "une discussion déjà là garde son relais");
+
+    banc.get_by_label("Messages").click();
+    banc.run_steps(3);
+    banc.get_by_label("Home").click();
+    banc.run_steps(3);
+    banc.get_all_by_label("Invite someone").next().unwrap().click();
+    banc.run_steps(3);
+    banc.get_by_label("Copy invite").click();
+    banc.run_steps(3);
+    assert_eq!(garde().groupes.last().unwrap().relais, "wss://relais.exemple.fr", "la nouvelle invitation passe par le nouveau");
+
+    banc.get_by_label("Settings").click();
+    banc.run_steps(3);
+    remplacer(&mut banc, "Relay server", " ");
+    banc.get_by_label("Save").click();
+    banc.run_steps(3);
+    assert_eq!(garde().relais, RELAIS_PAR_DEFAUT, "vide, on revient au relais d'origine");
+}
+
+#[test]
 fn contenus_extremes() {
     let dossier = tempfile::tempdir().unwrap();
     let (mut banc, evenements, _ordres) = converser(dossier.path(), 980.0, 720.0);
@@ -285,6 +329,9 @@ fn verifier_une_adresse() {
     evenements.send(arrivee(2, "Zina")).unwrap();
     evenements.send(message(1, "Salut, c'est Élise.")).unwrap();
     avancer(&mut banc, Duration::from_millis(900));
+    banc.get_by_label("Manage My group").click();
+    avancer(&mut banc, Duration::from_millis(300));
+    apercu(&mut banc, "29-fiche-du-groupe");
     banc.get_by_label("Élise, unverified").click();
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "30-fiche-a-verifier");
@@ -314,11 +361,16 @@ fn verifier_une_adresse() {
     avancer(&mut banc, Duration::from_millis(300));
     apercu(&mut banc, "33-liste-verifiee");
 
-    // La confiance suit la clé, pas le pseudo, et survit à une déconnexion.
+    // La confiance survit à une déconnexion, mais pas à un changement de nom : la marque dirait sinon « c'est bien lui » d'un autre.
+    evenements.send(Evenement::Depart { id: [1; 8] }).unwrap();
+    evenements.send(arrivee(1, "Élise")).unwrap();
+    banc.run_steps(3);
+    banc.get_by_label("Élise joined the group, address verified");
     evenements.send(Evenement::Depart { id: [1; 8] }).unwrap();
     evenements.send(arrivee(1, "Élise B")).unwrap();
     banc.run_steps(3);
-    banc.get_by_label("Élise B joined the group, address verified");
+    banc.get_by_label_contains("Élise B joined the group. You verified this address under another name, Élise.");
+    assert!(!relire(dossier.path()).verifie(&[1; 32]));
 
     let moi = Adresse::de_cle(&relire(dossier.path()).cle_publique);
     banc.get_by_label(&format!("Me, {}", moi.courte())).click();
@@ -328,6 +380,41 @@ fn verifier_une_adresse() {
     banc.get_by_label("Copy my address").click();
     banc.run_steps(3);
     banc.get_by_label("Address copied");
+}
+
+#[test]
+fn changer_de_code() {
+    for (largeur, nom) in [(980.0, "18-code-change"), (375.0, "19-petit-code-change")] {
+        let dossier = tempfile::tempdir().unwrap();
+        let (mut banc, _evenements, _ordres) = converser(dossier.path(), largeur, 640.0);
+        banc.get_by_label("Settings").click();
+        avancer(&mut banc, Duration::from_millis(300));
+        // Dans une petite fenêtre, la rangée des sections défile : « Passcode » n'y est pas encore à l'écran.
+        banc.get_by_label("Passcode").scroll_to_me();
+        avancer(&mut banc, Duration::from_millis(600));
+        banc.get_by_label("Passcode").click();
+        avancer(&mut banc, Duration::from_millis(300));
+        let neuf = "hangar tambour pluie";
+        let essayer = |banc: &mut Banc, ancien: &str, nouveau: &str, encore: &str| {
+            for (champ, valeur) in [("Current passcode", ancien), ("New passcode", nouveau), ("New passcode again", encore)] {
+                remplacer(banc, champ, valeur);
+            }
+            banc.get_by_label("Change passcode").click();
+            banc.run_steps(3);
+        };
+        essayer(&mut banc, CODE, "soleil marseille", "soleil marseille");
+        banc.get_by_label_contains("Too easy to guess. Use at least three random words");
+        essayer(&mut banc, CODE, neuf, "hangar tambour");
+        banc.get_by_label_contains("don't match");
+        essayer(&mut banc, neuf, neuf, neuf);
+        banc.get_by_label_contains("The current passcode is wrong");
+        assert!(Coffre::ouvrir(&dossier.path().join("coffre.aparte"), CODE).is_ok());
+        essayer(&mut banc, CODE, neuf, neuf);
+        banc.get_by_label_contains("Any copy of this drive made before still opens with the old one");
+        avancer(&mut banc, Duration::from_millis(300));
+        apercu(&mut banc, nom);
+        assert!(Coffre::ouvrir(&dossier.path().join("coffre.aparte"), neuf).is_ok());
+    }
 }
 
 #[test]
@@ -358,12 +445,12 @@ fn celui_qui_invite_est_verifie_d_office() {
     let coffre = Coffre::creer(&dossier.path().join("coffre.aparte"), CODE, avec_invitation).unwrap();
     let mut banc = lancer(dossier.path(), 980.0, 720.0);
     let (reseau, evenements, _ordres) = Reseau::factice();
-    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseaux(&banc.ctx, coffre, vec![reseau])));
+    banc.state_mut().ecran = Ecran::Conversation(Box::new(discuter(&banc.ctx, coffre, vec![reseau])));
     evenements.send(arrivee(3, "Inconnu")).unwrap();
     evenements.send(arrivee(4, "Zina")).unwrap();
     banc.run_steps(3);
     banc.get_by_label("Inconnu joined the group");
-    banc.get_by_label("Zina joined the group, address verified");
+    banc.get_by_label("Zina joined the group. Their address is the one from your invite");
     let relu = relire(dossier.path());
     assert!(relu.verifie(&[4; 32]) && !relu.verifie(&[3; 32]) && relu.groupes[0].inviteur.is_none());
 }
@@ -388,6 +475,7 @@ fn enregistrer_image(chemin: &Path, largeur: u32, hauteur: u32) {
 
 #[test]
 fn choisir_et_envoyer_une_image() {
+    indiquer_executable(env!("CARGO_BIN_EXE_aparte"));
     let dossier = tempfile::tempdir().unwrap();
     std::fs::create_dir(dossier.path().join("Vacances")).unwrap();
     std::fs::create_dir(dossier.path().join("vide")).unwrap();

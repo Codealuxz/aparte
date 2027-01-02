@@ -5,29 +5,37 @@ use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use super::atelier::{CHEMIN, DELAI, LIMITE_MEMOIRE};
-use super::isolement::{ECHEC, armer, partir, trop_gourmand};
+use super::atelier::{CONTENU, DELAI, DELAI_GRANDE, GRANDE, LIMITE_MEMOIRE};
+use super::isolement::{ECHEC, armer, enfermer, partir, trop_gourmand};
 use super::{Corps, Matiere, Recette, Vignette, archives, classer, images, pdf, son, systeme, texte};
+use crate::photo::recomposer;
 
 /// Les documents s'emboîtent parfois très profond, et le fil principal de Windows n'a qu'un mégaoctet de pile.
 const PILE: usize = 32 * 1024 * 1024;
 const PAS: Duration = Duration::from_millis(25);
 
+struct Demande {
+    nom: String,
+    matiere: Matiere,
+    grande: bool,
+}
+
 pub fn servir() -> ! {
     armer();
     let (dire, ecouter) = channel();
     let travail = std::thread::Builder::new().stack_size(PILE).spawn(move || {
-        let Some((nom, matiere)) = recevoir() else { partir(ECHEC) };
-        let _ = dire.send(());
-        let rendu = std::io::stdout().write_all(&preparer(&nom, &matiere).encoder()).and_then(|()| std::io::stdout().flush());
+        let Some(demande) = recevoir() else { partir(ECHEC) };
+        // Le fichier demandé est connu : à partir d'ici, le reste de l'ordinateur ne l'est plus.
+        enfermer(if let Matiere::Chemin(chemin) = &demande.matiere { Some(chemin) } else { None });
+        let _ = dire.send(if demande.grande { DELAI_GRANDE } else { DELAI });
+        let vignette = if demande.grande { Vignette::grande(recomposer(&demande.matiere)) } else { preparer(&demande.nom, &demande.matiere) };
+        let rendu = std::io::stdout().write_all(&vignette.encoder()).and_then(|()| std::io::stdout().flush());
         partir(if rendu.is_ok() { 0 } else { ECHEC })
     });
     // Tant que la demande arrive, rien ne presse : si l'appli se ferme, elle s'interrompt et `recevoir` échoue.
-    if travail.is_err() || ecouter.recv().is_err() {
-        partir(ECHEC);
-    }
+    let (Ok(_), Ok(delai)) = (travail, ecouter.recv()) else { partir(ECHEC) };
     // L'appli compte aussi, mais elle a pu être fermée entre-temps.
-    let limite = Instant::now() + DELAI + Duration::from_secs(1);
+    let limite = Instant::now() + delai + Duration::from_secs(1);
     while Instant::now() < limite && !trop_gourmand() {
         std::thread::sleep(PAS);
     }
@@ -35,7 +43,7 @@ pub fn servir() -> ! {
 }
 
 /// Un octet pour dire ce qui suit le nom, chemin ou contenu, la longueur du nom, le nom, puis tout le reste.
-fn recevoir() -> Option<(String, Matiere)> {
+fn recevoir() -> Option<Demande> {
     let mut entree = std::io::stdin().lock();
     let mut debut = [0u8; 3];
     entree.read_exact(&mut debut).ok()?;
@@ -43,13 +51,13 @@ fn recevoir() -> Option<(String, Matiere)> {
     entree.read_exact(&mut nom).ok()?;
     let mut suite = Vec::new();
     entree.take(LIMITE_MEMOIRE + 1).read_to_end(&mut suite).ok()?;
-    let matiere = if debut[0] == CHEMIN {
+    let matiere = if debut[0] & CONTENU == 0 {
         // SAFETY : ces octets viennent de `as_encoded_bytes`, dans le même programme.
         Matiere::Chemin(PathBuf::from(unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(suite) }))
     } else {
         Matiere::Memoire(suite.into())
     };
-    Some((String::from_utf8(nom).ok()?, matiere))
+    Some(Demande { nom: String::from_utf8(nom).ok()?, matiere, grande: debut[0] & GRANDE != 0 })
 }
 
 fn preparer(nom: &str, matiere: &Matiere) -> Vignette {

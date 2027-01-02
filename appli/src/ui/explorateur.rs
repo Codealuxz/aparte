@@ -148,8 +148,8 @@ fn ligne(ui: &mut Ui, source: egui::ImageSource<'static>, nom: &str, couleur: eg
     let survol = ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus());
     let (fond, encre) = if choisie { (BLANC.lerp_to_gamma(GRIS, survol * 0.3), NOIR) } else { (NOIR.lerp_to_gamma(ETEINT, survol), couleur) };
     ui.painter().rect_filled(if choisie { rect.shrink2(vec2(0.0, 1.0)) } else { rect }, 0.0, fond);
-    peindre_icone(ui, source, pos2(rect.left() + 16.0, rect.center().y), 18.0, encre);
-    ecrire_ligne(ui, pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, nom, mono(14.0), encre, rect.width() - 46.0);
+    peindre_icone(ui, source, pos2(rect.left() + 18.0, rect.center().y), ICONE, encre);
+    ecrire_ligne(ui, pos2(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, nom, mono(14.0), encre, rect.width() - 48.0);
     reponse.widget_info(|| if choisie { WidgetInfo::selected(Role::Button, true, true, nom) } else { WidgetInfo::labeled(Role::Button, true, nom) });
     reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }

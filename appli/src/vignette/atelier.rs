@@ -10,16 +10,20 @@ use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
-use super::{ARGUMENT, Recette, Vignette, classer};
+use super::{ARGUMENT, Corps, Recette, Vignette, classer};
 use crate::fichiers::ouvrir_source;
 
 pub const DELAI: Duration = Duration::from_secs(8);
+/// Une image à voir en entier vaut bien d'attendre un peu plus qu'un aperçu.
+pub const DELAI_GRANDE: Duration = Duration::from_secs(20);
 /// Ce qu'un fichier déjà chiffré peut prendre de mémoire pour être montré.
 pub const LIMITE_MEMOIRE: u64 = 64 * 1024 * 1024;
 const PAS: Duration = Duration::from_millis(10);
 
-pub const CHEMIN: u8 = 0;
-const CONTENU: u8 = 1;
+/// Le premier octet d'une demande : ce qui suit le nom, et la taille voulue.
+const CHEMIN: u8 = 0;
+pub const CONTENU: u8 = 1;
+pub const GRANDE: u8 = 2;
 
 /// Ce qui relance l'appli. Sous Linux, c'est parfois le chargeur du système suivi du programme.
 static COMMANDE: OnceLock<Vec<OsString>> = OnceLock::new();
@@ -133,14 +137,19 @@ impl Atelier {
         self.attendre_au_plus(DELAI, annule)
     }
 
-    fn attendre_au_plus(mut self, delai: Duration, annule: &dyn Fn() -> bool) -> Option<Vignette> {
+    fn attendre_au_plus(self, delai: Duration, annule: &dyn Fn() -> bool) -> Option<Vignette> {
+        Some(self.recevoir(delai, annule)?.and_then(|octets| Vignette::relire(&octets)).unwrap_or(Vignette::RIEN))
+    }
+
+    /// `None` si c'est annulé, `Some(None)` si rien n'est venu à temps.
+    fn recevoir(mut self, delai: Duration, annule: &dyn Fn() -> bool) -> Option<Option<Vec<u8>>> {
         self.entree = None;
         let limite = Instant::now() + delai;
         while !annule() {
             match self.sortie.recv_timeout(PAS) {
-                Ok(octets) => return Some(Vignette::relire(&octets).unwrap_or(Vignette::RIEN)),
+                Ok(octets) => return Some(Some(octets)),
                 Err(RecvTimeoutError::Timeout) if Instant::now() < limite => {}
-                Err(_) => return Some(Vignette::RIEN),
+                Err(_) => return Some(None),
             }
         }
         None
@@ -169,6 +178,21 @@ pub fn fabriquer(chemin: &Path, nom: &str, annule: &dyn Fn() -> bool) -> Option<
     let mut atelier = Atelier::ouvrir(commande, CHEMIN, nom)?;
     atelier.envoyer(std::path::absolute(chemin).ok()?.as_os_str().as_encoded_bytes());
     atelier.attendre(annule)
+}
+
+/// Une image en grand, recomposée en JPEG par le sous-processus. Sinon ce qu'il en dit, à ne pas montrer sans vérifier.
+pub fn agrandir(matiere: &Matiere, annule: &dyn Fn() -> bool) -> Result<Vec<u8>, Option<String>> {
+    let suite = GRANDE | if matches!(matiere, Matiere::Chemin(_)) { CHEMIN } else { CONTENU };
+    let mut atelier = COMMANDE.get().and_then(|commande| Atelier::ouvrir(commande, suite, "")).ok_or(None)?;
+    match matiere {
+        Matiere::Chemin(chemin) => atelier.envoyer(std::path::absolute(chemin).map_err(|_| None)?.as_os_str().as_encoded_bytes()),
+        Matiere::Memoire(octets) => atelier.envoyer(octets),
+    };
+    let reponse = atelier.recevoir(DELAI_GRANDE, annule).flatten().and_then(|octets| Vignette::decoder(&octets)).ok_or(None)?;
+    match reponse.corps {
+        Corps::Image(jpeg) => Ok(jpeg),
+        _ => Err(reponse.detail),
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -31,6 +31,18 @@ pub fn interdire_vidage_memoire() {
         let aucun = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         // SAFETY : la structure est valide pendant tout l'appel, et un refus laisse simplement le réglage du système.
         unsafe { libc::setrlimit(libc::RLIMIT_CORE, &aucun) };
+        // Un autre programme de la même session lirait sinon la mémoire de l'appli sans rien demander. macOS l'interdit déjà.
+        #[cfg(target_os = "linux")]
+        // SAFETY : un simple réglage du processus.
+        unsafe {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0)
+        };
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
+        // SAFETY : un réglage du processus : le rapport d'erreurs de Windows enregistrerait un bout de sa mémoire.
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     }
 }
 
@@ -39,10 +51,12 @@ pub fn fermer_si_retiree(coffre: PathBuf) {
     #[cfg(unix)]
     secours::armer();
     std::thread::spawn(move || {
+        // Pendant une mise à jour du format, le coffre attend un instant sous cet autre nom.
+        let noms = [coffre.with_extension("nouveau"), coffre];
         let mut absences = 0;
         loop {
             std::thread::sleep(INTERVALLE_SURVEILLANCE);
-            absences = if coffre.metadata().is_ok() { 0 } else { absences + 1 };
+            absences = if noms.iter().any(|nom| nom.metadata().is_ok()) { 0 } else { absences + 1 };
             if absences >= ABSENCES_AVANT_FERMETURE {
                 std::process::exit(0);
             }

@@ -1,8 +1,8 @@
 //! Les images. Avant l'envoi, elles sont recomposées : position GPS, appareil et date disparaissent.
 //! À l'arrivée, elles sont relues avec des limites strictes. Rien n'est jamais écrit sur le disque.
+//! Un fichier de l'ordinateur ou du coffre-fort est décodé dans un sous-processus : piégé, il n'atteint ni les clés ni la discussion.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Seek};
+use std::io::{BufRead, Cursor, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +10,9 @@ use eframe::egui::ColorImage;
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, RgbaImage};
+
+use crate::fichiers::ouvrir_source;
+use crate::vignette::{Matiere, agrandir};
 
 pub const COTE_MAX: u32 = 1600;
 pub const TAILLE_MAX: usize = 700 * 1024;
@@ -37,21 +40,45 @@ pub fn est_une_image(chemin: &Path) -> bool {
 }
 
 pub fn preparer(source: Source) -> Result<Photo, String> {
-    let image = match source {
-        Source::Fichier(chemin) => lire(&chemin)?,
+    match source {
+        Source::Fichier(chemin) => {
+            let (_, infos) = ouvrir_source(&chemin).map_err(|_| "Can't open this file.")?;
+            if infos.len() > TAILLE_MAX_SOURCE {
+                return Err("This file is over 60 MB.".into());
+            }
+            isoler(Matiere::Chemin(chemin), &|| false)
+        }
         Source::Pixels(pixels) => {
             let [largeur, hauteur] = pixels.resolution().map(|cote| cote as u32);
             let octets = pixels.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
-            DynamicImage::ImageRgba8(RgbaImage::from_raw(largeur, hauteur, octets).ok_or("The copied image can't be read.")?)
+            comprimer(&DynamicImage::ImageRgba8(RgbaImage::from_raw(largeur, hauteur, octets).ok_or("The copied image can't be read.")?), COTE_MAX)
         }
-    };
-    comprimer(&image, COTE_MAX)
+    }
+}
+
+/// Une image du coffre-fort, à la taille de l'écran. Elle reste en mémoire.
+pub fn apercu(octets: &[u8], annule: &dyn Fn() -> bool) -> Result<ColorImage, String> {
+    isoler(Matiere::Memoire(octets.into()), annule).map(|photo| photo.pixels)
+}
+
+/// Ce que le sous-processus répond n'est pas cru sur parole : l'image est relue comme celle d'un inconnu, et seules ces phrases passent.
+fn isoler(matiere: Matiere, annule: &dyn Fn() -> bool) -> Result<Photo, String> {
+    match agrandir(&matiere, annule) {
+        Ok(jpeg) => relire(&jpeg).map(|pixels| Photo { jpeg, pixels }).ok_or_else(|| ILLISIBLE.into()),
+        Err(raison) => Err([TROP_GRANDE, TROP_LOURDE, VIDE].into_iter().find(|connue| raison.as_deref() == Some(connue)).unwrap_or(ILLISIBLE).into()),
+    }
+}
+
+/// Le travail du sous-processus.
+pub(crate) fn recomposer(matiere: &Matiere) -> Result<Vec<u8>, String> {
+    let image = decoder(matiere.ouvrir().ok_or(ILLISIBLE)?)?;
+    comprimer(&image, COTE_MAX).map(|photo| photo.jpeg)
 }
 
 /// Un JPEG que `relire` accepte, au plus de cette taille.
 pub(crate) fn comprimer(image: &DynamicImage, mut cote: u32) -> Result<Photo, String> {
     if image.width() == 0 || image.height() == 0 {
-        return Err("This image is empty.".into());
+        return Err(VIDE.into());
     }
     while cote >= 400 {
         let reduite = aplatir(if image.width().max(image.height()) > cote { image.resize(cote, cote, FilterType::CatmullRom) } else { image.clone() });
@@ -64,28 +91,14 @@ pub(crate) fn comprimer(image: &DynamicImage, mut cote: u32) -> Result<Photo, St
         }
         cote = cote * 2 / 3;
     }
-    Err("This image is too heavy.".into())
+    Err(TROP_LOURDE.into())
 }
 
 const ILLISIBLE: &str = "Can't read this image. aparte takes JPEG, PNG, WebP and GIF files.";
-
-fn lire(chemin: &Path) -> Result<DynamicImage, String> {
-    let fichier = File::open(chemin).map_err(|_| "Can't open this file.")?;
-    let infos = fichier.metadata().map_err(|_| "Can't open this file.")?;
-    if !infos.is_file() {
-        return Err(ILLISIBLE.into());
-    }
-    if infos.len() > TAILLE_MAX_SOURCE {
-        return Err("This file is over 60 MB.".into());
-    }
-    decoder(BufReader::new(fichier))
-}
-
-/// Une image du coffre-fort, à la taille de l'écran. Elle reste en mémoire.
-pub fn apercu(octets: &[u8]) -> Result<ColorImage, String> {
-    let image = decoder(Cursor::new(octets))?;
-    Ok(en_pixels(&aplatir(if image.width().max(image.height()) > COTE_MAX { image.resize(COTE_MAX, COTE_MAX, FilterType::CatmullRom) } else { image })))
-}
+// Ces trois-là reviennent du sous-processus, et tiennent dans le détail d'un aperçu.
+const TROP_GRANDE: &str = "This image is too large.";
+const TROP_LOURDE: &str = "This image is too heavy.";
+const VIDE: &str = "This image is empty.";
 
 pub(crate) fn decoder(source: impl BufRead + Seek) -> Result<DynamicImage, String> {
     let lecteur = ImageReader::new(source).with_guessed_format().map_err(|_| ILLISIBLE)?;
@@ -96,7 +109,7 @@ pub(crate) fn decoder(source: impl BufRead + Seek) -> Result<DynamicImage, Strin
     let mut decodeur = lecteur.into_decoder().map_err(|_| ILLISIBLE)?;
     let (largeur, hauteur) = decodeur.dimensions();
     if largeur.max(hauteur) > COTE_MAX_SOURCE || decodeur.total_bytes() > MEMOIRE_MAX_SOURCE {
-        return Err("This image is too large.".into());
+        return Err(TROP_GRANDE.into());
     }
     // Un téléphone range souvent la photo couchée et note le sens à côté : sans ça, elle partirait de travers.
     let sens = decodeur.orientation().map_err(|_| ILLISIBLE)?;
@@ -165,7 +178,12 @@ mod tests {
         let dossier = tempfile::tempdir().unwrap();
         let chemin = dossier.path().join("image.bin");
         image.save_with_format(&chemin, format).unwrap();
-        preparer(Source::Fichier(chemin))
+        sur_place(chemin)
+    }
+
+    /// Sans le sous-processus, que les tests de `tests/vignettes.rs` passent, eux, pour de vrai.
+    fn sur_place(chemin: PathBuf) -> Result<Photo, String> {
+        recomposer(&Matiere::Chemin(chemin)).map(|jpeg| Photo { pixels: relire(&jpeg).unwrap(), jpeg })
     }
 
     fn bruit(largeur: u32, hauteur: u32) -> RgbImage {
@@ -203,7 +221,7 @@ mod tests {
         let chemin = dossier.path().join("vacances.jpg");
         std::fs::write(&chemin, &avec_position).unwrap();
 
-        let photo = preparer(Source::Fichier(chemin)).unwrap();
+        let photo = sur_place(chemin).unwrap();
         assert_eq!(photo.pixels.resolution(), [20, 80], "la photo devait être redressée");
         for trace in [&b"Exif"[..], b"GPS", b"48.8566"] {
             assert!(!photo.jpeg.windows(trace.len()).any(|f| f == trace), "il reste une trace de la photo d'origine");

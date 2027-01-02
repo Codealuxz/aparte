@@ -17,17 +17,21 @@ use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 use crate::coffre::{Coffre, hasard};
+use crate::disque::{self, Verrou};
 use crate::vignette::{self, Atelier, Corps, LIMITE_MEMOIRE, Recette, Vignette};
 
 pub const DOSSIER: &str = "coffre-fort";
 
-const MAGIE: &[u8; 8] = b"APFORT1\0";
+const MAGIE: &[u8; 8] = b"APFORT2\0";
+const ANCIENNE_MAGIE: &[u8; 8] = b"APFORT1\0";
 const TAILLE_SEL: usize = 32;
 const TAILLE_SCEAU: usize = 16;
 /// Nom, taille et date, complétés par des zéros : la longueur du nom ne se devine pas.
 const TAILLE_ENTETE: usize = 4096;
 const DEBUT: usize = MAGIE.len() + TAILLE_SEL + TAILLE_ENTETE + TAILLE_SCEAU;
 const MORCEAU: usize = 1024 * 1024;
+/// Le moins qu'un fichier occupe.
+const PALIER_MIN: u64 = 16 * 1024;
 /// Sans pauses, le système garderait des gigaoctets en attente : la barre mentirait, et annuler prendrait des minutes.
 const PAS_SYNCHRO: usize = 8 * MORCEAU;
 
@@ -35,7 +39,8 @@ const CHIFFRE: &str = "aparte";
 const PROVISOIRE: &str = "provisoire";
 const VIGNETTE: &str = "vignette";
 
-const MAGIE_VIGNETTE: &[u8; 8] = b"APVIGN1\0";
+const MAGIE_VIGNETTE: &[u8; 8] = b"APVIGN2\0";
+const ANCIENNE_MAGIE_VIGNETTE: &[u8; 8] = b"APVIGN1\0";
 /// La taille d'un aperçu en dirait long sur ce qu'il montre : elle est arrondie.
 const PALIER_VIGNETTE: usize = 16 * 1024;
 const DEBUT_VIGNETTE: usize = MAGIE_VIGNETTE.len() + TAILLE_SEL;
@@ -60,6 +65,7 @@ pub enum Erreur {
     Annule,
     Introuvable,
     Dossier,
+    DossierDetourne,
     PasOrdinaire,
     LectureRefusee,
     Change,
@@ -78,6 +84,7 @@ impl std::fmt::Display for Erreur {
             Self::Annule => "Cancelled.",
             Self::Introuvable => "This file is no longer there.",
             Self::Dossier => "This is a folder. Zip it first.",
+            Self::DossierDetourne => "The coffre-fort folder on this drive is a link to somewhere else. Remove that link, then try again.",
             Self::PasOrdinaire => "This is a shortcut or a special file. Add the original file instead.",
             Self::LectureRefusee => "This computer won't let aparte read this file.",
             Self::Change => "This file changed while it was being copied. Close it, then try again.",
@@ -182,6 +189,9 @@ struct Entete {
     nom: String,
     taille: u64,
     date: i64,
+    /// Téléchargé : le système devra encore s'en méfier une fois sorti.
+    #[serde(default)]
+    internet: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +210,8 @@ pub struct Inventaire {
     pub fichiers: Vec<Fichier>,
     /// Abîmés dès l'en-tête, ou chiffrés par un autre coffre : rien ne permet de les distinguer.
     pub illisibles: usize,
+    /// Encore chiffrés comme avant la 1.4 : à passer à `convertir`.
+    pub anciens: Vec<Fichier>,
 }
 
 /// Un aperçu relu sur la clé, et les systèmes qui ont déjà essayé de le faire avec cette version.
@@ -210,48 +222,97 @@ struct VignetteRangee {
 
 struct Ouvert {
     source: File,
+    magie: &'static [u8; 8],
     cle: Zeroizing<[u8; 32]>,
     entete: Entete,
+    /// Ce qui est vraiment chiffré : le fichier, puis des zéros qui cachent sa taille.
+    etendue: u64,
     entier: bool,
+}
+
+/// Une façon de chiffrer : la clé dont tout dépend, et les marques qui la désignent au début des fichiers.
+#[derive(Clone)]
+struct Format {
+    magie: &'static [u8; 8],
+    magie_vignette: &'static [u8; 8],
+    cle: Zeroizing<[u8; 32]>,
+}
+
+impl Format {
+    fn cles(&self, sel: &[u8; TAILLE_SEL]) -> [Zeroizing<[u8; 32]>; 2] {
+        [&b"aparte/coffre-fort/en-tete"[..], b"aparte/coffre-fort/contenu"].map(|usage| deriver(Some(sel), &self.cle, usage))
+    }
+
+    /// Le numéro du fichier est scellé avec son en-tête : échanger deux fichiers, ou en renommer un, se voit.
+    fn lien_entete(&self, id: &[u8; 16]) -> Vec<u8> {
+        if self.ancien() { self.magie.to_vec() } else { lier_fichier(self.magie, id).to_vec() }
+    }
+
+    fn etendue(&self, taille: u64) -> u64 {
+        if self.ancien() { taille } else { rembourrer(taille) }
+    }
+
+    fn ancien(&self) -> bool {
+        self.magie == ANCIENNE_MAGIE
+    }
+
+    fn cle_vignette(&self, sel: &[u8; TAILLE_SEL]) -> Zeroizing<[u8; 32]> {
+        deriver(Some(sel), &self.cle, b"aparte/coffre-fort/vignette")
+    }
 }
 
 #[derive(Clone)]
 pub struct Reserve {
     dossier: PathBuf,
-    cle: Zeroizing<[u8; 32]>,
+    /// Le premier sert à écrire. Le second, s'il existe, seulement à relire les fichiers d'avant.
+    formats: Vec<Format>,
+    /// Un travail en cours garde la clé réservée, même une fois l'écran verrouillé.
+    _verrou: Option<Arc<Verrou>>,
 }
 
 impl Reserve {
-    /// La clé vient de l'identité, pas du code d'accès : changer de code ne demande de rechiffrer aucun fichier.
+    /// La clé est tirée au hasard et ne dépend pas du code d'accès : changer de code ne demande de rechiffrer aucun fichier.
     pub fn ouvrir(coffre: &Coffre) -> Self {
-        Self::new(coffre.dossier().join(DOSSIER), &coffre.contenu.cle_privee)
+        Self { _verrou: coffre.verrou(), ..Self::new(coffre.dossier().join(DOSSIER), coffre.contenu.cle_fichiers.as_ref(), &coffre.contenu.cle_privee) }
     }
 
-    fn new(dossier: PathBuf, cle_privee: &[u8; 32]) -> Self {
-        Self { dossier, cle: deriver(None, cle_privee, b"aparte/coffre-fort") }
+    /// Avant la 1.4, la clé venait de l'identité X25519. Tous les contacts en connaissent la moitié publique, et un ordinateur
+    /// quantique en tirerait l'autre, donc les fichiers, sans passer par le code.
+    fn new(dossier: PathBuf, cle_fichiers: Option<&[u8; 32]>, cle_privee: &[u8; 32]) -> Self {
+        let deriver = |secret| deriver(None, secret, b"aparte/coffre-fort");
+        let actuel = cle_fichiers.map(|secret| Format { magie: MAGIE, magie_vignette: MAGIE_VIGNETTE, cle: deriver(secret) });
+        let ancien = Format { magie: ANCIENNE_MAGIE, magie_vignette: ANCIENNE_MAGIE_VIGNETTE, cle: deriver(cle_privee) };
+        Self { dossier, formats: actuel.into_iter().chain([ancien]).collect(), _verrou: None }
+    }
+
+    fn actuel(&self) -> &Format {
+        &self.formats[0]
     }
 
     fn chemin(&self, id: &[u8; 16], extension: &str) -> PathBuf {
         self.dossier.join(format!("{}.{extension}", hexa(id)))
     }
 
-    fn cles(&self, sel: &[u8; TAILLE_SEL]) -> [Zeroizing<[u8; 32]>; 2] {
-        [&b"aparte/coffre-fort/en-tete"[..], b"aparte/coffre-fort/contenu"].map(|usage| deriver(Some(sel), &self.cle, usage))
-    }
-
     /// Ce qu'une clé arrachée ou un plantage a laissé en plan, et les aperçus dont le fichier n'est plus là.
     pub fn nettoyer(&self) {
+        if disque::est_detourne(&self.dossier) {
+            return;
+        }
         for entree in fs::read_dir(&self.dossier).into_iter().flatten().flatten() {
             let orpheline = || lire_id(&entree, VIGNETTE).is_some_and(|id| self.chemin(&id, CHIFFRE).try_exists().is_ok_and(|present| !present));
-            if lire_id(&entree, PROVISOIRE).is_some() || orpheline() {
-                // Un reste qui résiste ne gêne personne : il n'apparaît jamais dans la liste.
+            // Un reste qui résiste ne gêne personne : il n'apparaît jamais dans la liste.
+            if lire_id(&entree, PROVISOIRE).is_some() {
+                // Sans l'écraser : si une autre fenêtre est justement en train de le finir, elle échouera au lieu de ranger un fichier vide.
                 let _ = fs::remove_file(entree.path());
+            } else if orpheline() {
+                let _ = disque::effacer(&entree.path(), DEBUT as u64);
             }
         }
     }
 
     /// Les plus récents d'abord. Un fichier illisible est compté, jamais bloquant.
     pub fn lister(&self) -> Result<Inventaire, Erreur> {
+        self.verifier_dossier()?;
         let entrees = match fs::read_dir(&self.dossier) {
             Ok(entrees) => entrees,
             Err(erreur) if erreur.kind() == ErrorKind::NotFound => return Ok(Inventaire::default()),
@@ -260,13 +321,19 @@ impl Reserve {
         let mut inventaire = Inventaire::default();
         for id in entrees.flatten().filter_map(|entree| lire_id(&entree, CHIFFRE)) {
             match self.ouvrir_fichier(&id) {
-                Ok(ouvert) => inventaire.fichiers.push(Fichier {
-                    id,
-                    nom: nom_acceptable(&ouvert.entete.nom).into(),
-                    taille: ouvert.entete.taille,
-                    date: ouvert.entete.date,
-                    entier: ouvert.entier,
-                }),
+                Ok(ouvert) => {
+                    let fichier = Fichier {
+                        id,
+                        nom: nom_acceptable(&ouvert.entete.nom).into(),
+                        taille: ouvert.entete.taille,
+                        date: ouvert.entete.date,
+                        entier: ouvert.entier,
+                    };
+                    if ouvert.entier && ouvert.magie != self.actuel().magie {
+                        inventaire.anciens.push(fichier.clone());
+                    }
+                    inventaire.fichiers.push(fichier);
+                }
                 Err(_) => inventaire.illisibles += 1,
             }
         }
@@ -274,23 +341,25 @@ impl Reserve {
         Ok(inventaire)
     }
 
+    fn verifier_dossier(&self) -> Result<(), Erreur> {
+        if disque::est_detourne(&self.dossier) { Err(Erreur::DossierDetourne) } else { Ok(()) }
+    }
+
     fn ouvrir_fichier(&self, id: &[u8; 16]) -> Result<Ouvert, Erreur> {
-        let mut source = File::open(self.chemin(id, CHIFFRE)).map_err(traduire(Erreur::LectureRefusee))?;
-        let longueur = source.metadata().map_err(traduire(Erreur::LectureRefusee))?.len();
+        let (mut source, infos) = disque::ouvrir_ordinaire(&self.chemin(id, CHIFFRE)).map_err(traduire(Erreur::LectureRefusee))?.ok_or(Erreur::Abime)?;
         let mut debut = [0u8; DEBUT];
         source.read_exact(&mut debut).map_err(lecture_chiffree)?;
         let (magie, reste) = debut.split_at(MAGIE.len());
         let (sel, secret) = reste.split_at(TAILLE_SEL);
-        if magie != MAGIE {
-            return Err(Erreur::Abime);
-        }
-        let [cle_entete, cle] = self.cles(sel.try_into().expect("taille fixe"));
-        let clair = chiffre(&cle_entete).decrypt(&nonce(0), Payload { msg: secret, aad: MAGIE }).map_err(|_| Erreur::Abime)?;
+        let format = self.formats.iter().find(|format| format.magie == magie).ok_or(Erreur::Abime)?;
+        let [cle_entete, cle] = format.cles(sel.try_into().expect("taille fixe"));
+        let clair = chiffre(&cle_entete).decrypt(&nonce(0), Payload { msg: secret, aad: &format.lien_entete(id) }).map_err(|_| Erreur::Abime)?;
         let clair = Zeroizing::new(clair);
         let fin = clair.iter().rposition(|octet| *octet != 0).map_or(0, |place| place + 1);
         let entete: Entete = serde_json::from_slice(&clair[..fin]).map_err(|_| Erreur::Abime)?;
-        let entier = longueur_chiffree(entete.taille) == Some(longueur);
-        Ok(Ouvert { source, cle, entete, entier })
+        let etendue = format.etendue(entete.taille);
+        let entier = longueur_chiffree(etendue) == Some(infos.len());
+        Ok(Ouvert { source, magie: format.magie, cle, entete, etendue, entier })
     }
 
     /// Chiffre une copie du fichier, et fait son aperçu en même temps. L'original n'est ni modifié, ni supprimé.
@@ -315,36 +384,16 @@ impl Reserve {
         // Le Mac sépare les lettres de leurs accents dans les noms de fichiers, Windows et Linux non.
         let nom: String = source.file_name().unwrap_or_default().to_string_lossy().nfc().collect();
         let date = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let (id, sel) = (tirer::<16>()?, tirer::<TAILLE_SEL>()?);
-        let [cle_entete, cle] = self.cles(&sel);
-
-        let entete = Entete { nom, taille, date };
-        let mut clair = Zeroizing::new(Vec::with_capacity(TAILLE_ENTETE));
-        serde_json::to_writer(&mut *clair, &entete).map_err(|e| Erreur::Disque(e.to_string()))?;
-        if clair.len() > TAILLE_ENTETE {
-            return Err(Erreur::Disque("the file name is too long".into()));
-        }
-        clair.resize(TAILLE_ENTETE, 0);
-        let secret = chiffre(&cle_entete).encrypt(&nonce(0), Payload { msg: &clair, aad: MAGIE }).map_err(|_| chiffrement_impossible())?;
-
-        let sur_la_cle = || traduire(Erreur::CleEnLectureSeule);
-        fs::create_dir_all(&self.dossier).map_err(sur_la_cle())?;
-        let mut copie = Provisoire::creer(self.chemin(&id, PROVISOIRE)).map_err(sur_la_cle())?;
-        copie.ecrire(&[&MAGIE[..], &sel, &secret].concat()).map_err(sur_la_cle())?;
-
-        let moteur = chiffre(&cle);
-        let mut tampon = Zeroizing::new(vec![0u8; MORCEAU + TAILLE_SCEAU]);
-        for Morceau { numero, longueur, dernier } in morceaux(taille) {
+        let id = tirer::<16>()?;
+        let entete = Entete { nom, taille, date, internet: disque::vient_d_internet(source) };
+        let mut copie = self.commencer(&id, &entete)?;
+        for Morceau { longueur, .. } in morceaux(taille) {
             suivi.continuer()?;
-            lecture.read_exact(&mut tampon[..longueur]).map_err(|erreur| match erreur.kind() {
+            lecture.read_exact(copie.place(longueur)).map_err(|erreur| match erreur.kind() {
                 ErrorKind::UnexpectedEof => Erreur::Change,
                 _ => traduire(Erreur::LectureRefusee)(erreur),
             })?;
-            let sceau = moteur
-                .encrypt_inout_detached(&nonce(numero), &lier(numero, dernier), (&mut tampon[..longueur]).into())
-                .map_err(|_| chiffrement_impossible())?;
-            tampon[longueur..longueur + TAILLE_SCEAU].copy_from_slice(&sceau);
-            copie.ecrire(&tampon[..longueur + TAILLE_SCEAU]).map_err(sur_la_cle())?;
+            copie.sceller(longueur)?;
             suivi.avancer(longueur);
         }
         let encore = lecture.read(&mut [0]).map_err(traduire(Erreur::LectureRefusee))?;
@@ -352,15 +401,65 @@ impl Reserve {
         if encore > 0 || apres.modified().ok() != infos.modified().ok() {
             return Err(Erreur::Change);
         }
-        suivi.continuer()?;
-        copie.achever().and_then(|()| copie.nommer(&self.chemin(&id, CHIFFRE))).map_err(sur_la_cle())?;
+        copie.terminer(&self.chemin(&id, CHIFFRE), suivi)?;
         Ok(Fichier { id, nom: nom_acceptable(&entete.nom).into(), taille, date, entier: true })
+    }
+
+    /// Rechiffre avec la clé d'aujourd'hui un fichier d'avant la 1.4. L'ancien n'est remplacé qu'une fois le nouveau écrit en entier :
+    /// une clé arrachée au milieu garde l'un ou l'autre.
+    pub fn convertir(&self, id: &[u8; 16], suivi: &Suivi) -> Result<(), Erreur> {
+        let ouvert = self.ouvrir_fichier(id)?;
+        if ouvert.magie == self.actuel().magie {
+            return Ok(());
+        }
+        let mut copie = self.commencer(id, &ouvert.entete)?;
+        ouvert.dechiffrer(suivi, |clair| {
+            copie.place(clair.len()).copy_from_slice(clair);
+            copie.sceller(clair.len())
+        })?;
+        let chemin = self.chemin(id, CHIFFRE);
+        // Supprimé entre-temps : le remettre en place le ferait réapparaître.
+        if !chemin.try_exists().map_err(traduire(Erreur::CleEnLectureSeule))? {
+            return Err(Erreur::Introuvable);
+        }
+        copie.terminer(&chemin, suivi)
+    }
+
+    /// L'aperçu passe avant son fichier, qui seul dit ce qu'il reste à convertir.
+    pub fn convertir_vignette(&self, id: &[u8; 16]) -> Result<(), Erreur> {
+        match self.lire_vignette(id) {
+            Some(VignetteRangee { vignette, essais }) => self.ranger_vignette(id, &vignette, essais),
+            None => Ok(()),
+        }
+    }
+
+    /// Ouvre la copie chiffrée et y écrit l'en-tête.
+    fn commencer(&self, id: &[u8; 16], entete: &Entete) -> Result<Copie, Erreur> {
+        self.verifier_dossier()?;
+        let format = self.actuel();
+        let magie = format.magie;
+        let sel = tirer::<TAILLE_SEL>()?;
+        let [cle_entete, cle] = format.cles(&sel);
+        let mut clair = Zeroizing::new(Vec::with_capacity(TAILLE_ENTETE));
+        serde_json::to_writer(&mut *clair, entete).map_err(|e| Erreur::Disque(e.to_string()))?;
+        if clair.len() > TAILLE_ENTETE {
+            return Err(Erreur::Disque("the file name is too long".into()));
+        }
+        clair.resize(TAILLE_ENTETE, 0);
+        let secret = chiffre(&cle_entete).encrypt(&nonce(0), Payload { msg: &clair, aad: &format.lien_entete(id) }).map_err(|_| chiffrement_impossible())?;
+
+        let sur_la_cle = || traduire(Erreur::CleEnLectureSeule);
+        fs::create_dir_all(&self.dossier).map_err(sur_la_cle())?;
+        let mut fichier = Provisoire::creer(self.chemin(&tirer()?, PROVISOIRE)).map_err(sur_la_cle())?;
+        fichier.ecrire(&[&magie[..], &sel, &secret].concat()).map_err(sur_la_cle())?;
+        let tampon = Zeroizing::new(vec![0u8; MORCEAU + TAILLE_SCEAU]);
+        Ok(Copie { fichier, magie, moteur: chiffre(&cle), tampon, numero: 0, etendue: format.etendue(entete.taille) })
     }
 
     /// Pose une copie en clair dans `dossier`, sans rien écraser. Renvoie le chemin obtenu.
     pub fn sortir(&self, id: &[u8; 16], dossier: &Path, suivi: &Suivi) -> Result<PathBuf, Erreur> {
         let ouvert = self.ouvrir_fichier(id)?;
-        let nom = nom_acceptable(&ouvert.entete.nom);
+        let (nom, internet) = (nom_acceptable(&ouvert.entete.nom), ouvert.entete.internet);
         let sur_place = || |erreur: io::Error| match erreur.kind() {
             ErrorKind::NotFound => Erreur::DossierRefuse,
             _ => traduire(Erreur::DossierRefuse)(erreur),
@@ -369,6 +468,9 @@ impl Reserve {
         ouvert.dechiffrer(suivi, |clair| copie.ecrire(clair).map_err(sur_place()))?;
         copie.achever().map_err(sur_place())?;
         suivi.continuer()?;
+        if internet {
+            disque::marquer_internet(&copie.chemin);
+        }
         let arrivee = reserver(dossier, &nom).map_err(sur_place())?;
         if let Err(erreur) = copie.nommer(&arrivee) {
             // La place réservée est un fichier vide : la laisser ferait croire que la copie a réussi.
@@ -395,10 +497,10 @@ impl Reserve {
 
     pub fn supprimer(&self, id: &[u8; 16]) -> Result<(), Erreur> {
         let chemin = self.chemin(id, CHIFFRE);
-        fs::remove_file(&chemin).map_err(traduire(Erreur::CleEnLectureSeule))?;
+        disque::effacer(&chemin, DEBUT as u64).map_err(traduire(Erreur::CleEnLectureSeule))?;
         // S'il résiste, `nettoyer` s'en chargera : il n'a plus de fichier.
-        let _ = fs::remove_file(self.chemin(id, VIGNETTE));
-        fixer_dossier(&chemin);
+        let _ = disque::effacer(&self.chemin(id, VIGNETTE), DEBUT as u64);
+        disque::fixer_dossier(&chemin);
         Ok(())
     }
 
@@ -454,9 +556,11 @@ impl Reserve {
     fn lire_vignette(&self, id: &[u8; 16]) -> Option<VignetteRangee> {
         let mut secret = Vec::new();
         let limite = (DEBUT_VIGNETTE + longueur_de_vignette(2 + Vignette::TAILLE_MAX) + TAILLE_SCEAU) as u64;
-        File::open(self.chemin(id, VIGNETTE)).ok()?.take(limite).read_to_end(&mut secret).ok()?;
-        let (sel, secret) = secret.strip_prefix(MAGIE_VIGNETTE)?.split_first_chunk()?;
-        let clair = Zeroizing::new(chiffre(&self.cle_vignette(sel)).decrypt(&nonce(0), Payload { msg: secret, aad: &lier_vignette(id) }).ok()?);
+        disque::ouvrir_ordinaire(&self.chemin(id, VIGNETTE)).ok()??.0.take(limite).read_to_end(&mut secret).ok()?;
+        let format = self.formats.iter().find(|format| secret.starts_with(format.magie_vignette))?;
+        let (sel, secret) = secret[format.magie_vignette.len()..].split_first_chunk()?;
+        let lien = lier_fichier(format.magie_vignette, id);
+        let clair = Zeroizing::new(chiffre(&format.cle_vignette(sel)).decrypt(&nonce(0), Payload { msg: secret, aad: &lien }).ok()?);
         let (&[version, essais], contenu) = clair.split_first_chunk()?;
         let essais = if version < VERSION_VIGNETTE { 0 } else { essais };
         Some(VignetteRangee { vignette: Vignette::decoder(contenu)?, essais })
@@ -468,15 +572,52 @@ impl Reserve {
         let mut clair = Zeroizing::new(vec![0; longueur_de_vignette(2 + contenu.len())]);
         clair[..2].copy_from_slice(&[VERSION_VIGNETTE, essais]);
         clair[2..2 + contenu.len()].copy_from_slice(&contenu);
-        let secret = chiffre(&self.cle_vignette(&sel)).encrypt(&nonce(0), Payload { msg: &clair, aad: &lier_vignette(id) }).map_err(|_| chiffrement_impossible())?;
+        let format = self.actuel();
+        let lien = lier_fichier(format.magie_vignette, id);
+        let secret = chiffre(&format.cle_vignette(&sel)).encrypt(&nonce(0), Payload { msg: &clair, aad: &lien }).map_err(|_| chiffrement_impossible())?;
         let sur_la_cle = || traduire(Erreur::CleEnLectureSeule);
-        let mut copie = Provisoire::creer(self.chemin(id, PROVISOIRE)).map_err(sur_la_cle())?;
-        copie.ecrire(&[&MAGIE_VIGNETTE[..], &sel, &secret].concat()).map_err(sur_la_cle())?;
+        let mut copie = Provisoire::creer(self.chemin(&tirer()?, PROVISOIRE)).map_err(sur_la_cle())?;
+        copie.ecrire(&[&format.magie_vignette[..], &sel, &secret].concat()).map_err(sur_la_cle())?;
         copie.achever().and_then(|()| copie.nommer(&self.chemin(id, VIGNETTE))).map_err(sur_la_cle())
     }
+}
 
-    fn cle_vignette(&self, sel: &[u8; TAILLE_SEL]) -> Zeroizing<[u8; 32]> {
-        deriver(Some(sel), &self.cle, b"aparte/coffre-fort/vignette")
+/// Une copie chiffrée en cours d'écriture, morceau par morceau.
+struct Copie {
+    fichier: Provisoire,
+    magie: &'static [u8; 8],
+    moteur: XChaCha20Poly1305,
+    tampon: Zeroizing<Vec<u8>>,
+    numero: u64,
+    etendue: u64,
+}
+
+impl Copie {
+    /// Où poser le prochain morceau en clair, avant de le sceller.
+    fn place(&mut self, longueur: usize) -> &mut [u8] {
+        &mut self.tampon[..longueur]
+    }
+
+    /// Scelle ce qui vient d'être posé, complété par des zéros jusqu'à la taille prévue.
+    fn sceller(&mut self, utile: usize) -> Result<(), Erreur> {
+        let Some(Morceau { numero, longueur, dernier }) = morceau(self.etendue, self.numero) else { return Err(Erreur::Change) };
+        self.tampon[utile..longueur].fill(0);
+        let sceau = self
+            .moteur
+            .encrypt_inout_detached(&nonce(numero), &lier(self.magie, numero, dernier), (&mut self.tampon[..longueur]).into())
+            .map_err(|_| chiffrement_impossible())?;
+        self.tampon[longueur..longueur + TAILLE_SCEAU].copy_from_slice(&sceau);
+        self.numero += 1;
+        self.fichier.ecrire(&self.tampon[..longueur + TAILLE_SCEAU]).map_err(traduire(Erreur::CleEnLectureSeule))
+    }
+
+    fn terminer(mut self, arrivee: &Path, suivi: &Suivi) -> Result<(), Erreur> {
+        while self.numero < nombre_de_morceaux(self.etendue) {
+            suivi.continuer()?;
+            self.sceller(0)?;
+        }
+        suivi.continuer()?;
+        self.fichier.achever().and_then(|()| self.fichier.nommer(arrivee)).map_err(traduire(Erreur::CleEnLectureSeule))
     }
 }
 
@@ -489,10 +630,10 @@ fn longueur_de_vignette(contenu: usize) -> usize {
     contenu.next_multiple_of(PALIER_VIGNETTE)
 }
 
-/// Le fichier est scellé avec son aperçu : donner à l'un celui d'un autre se voit.
-fn lier_vignette(id: &[u8; 16]) -> [u8; 24] {
+/// Le numéro du fichier est scellé avec ce qui le décrit : donner à l'un l'aperçu ou le nom d'un autre se voit.
+fn lier_fichier(magie: &[u8; 8], id: &[u8; 16]) -> [u8; 24] {
     let mut lien = [0u8; 24];
-    lien[..8].copy_from_slice(MAGIE_VIGNETTE);
+    lien[..8].copy_from_slice(magie);
     lien[8..].copy_from_slice(id);
     lien
 }
@@ -504,14 +645,19 @@ impl Ouvert {
         }
         let moteur = chiffre(&self.cle);
         let mut tampon = Zeroizing::new(vec![0u8; MORCEAU + TAILLE_SCEAU]);
-        for Morceau { numero, longueur, dernier } in morceaux(self.entete.taille) {
+        let mut reste = self.entete.taille;
+        for Morceau { numero, longueur, dernier } in morceaux(self.etendue) {
             suivi.continuer()?;
             self.source.read_exact(&mut tampon[..longueur + TAILLE_SCEAU]).map_err(lecture_chiffree)?;
             let (clair, sceau) = tampon[..longueur + TAILLE_SCEAU].split_at_mut(longueur);
             let sceau = Tag::try_from(&*sceau).expect("taille fixe");
-            moteur.decrypt_inout_detached(&nonce(numero), &lier(numero, dernier), (&mut *clair).into(), &sceau).map_err(|_| Erreur::Abime)?;
-            vers(clair)?;
-            suivi.avancer(longueur);
+            moteur.decrypt_inout_detached(&nonce(numero), &lier(self.magie, numero, dernier), (&mut *clair).into(), &sceau).map_err(|_| Erreur::Abime)?;
+            let utile = reste.min(longueur as u64) as usize;
+            if utile > 0 {
+                vers(&clair[..utile])?;
+            }
+            suivi.avancer(utile);
+            reste -= utile as u64;
         }
         Ok(())
     }
@@ -525,11 +671,23 @@ struct Morceau {
 
 /// Un fichier vide a quand même un morceau, vide : sans lui, rien ne prouverait qu'il l'était au départ.
 fn morceaux(taille: u64) -> impl Iterator<Item = Morceau> {
+    (0..).map_while(move |numero| morceau(taille, numero))
+}
+
+fn morceau(taille: u64, numero: u64) -> Option<Morceau> {
     let nombre = nombre_de_morceaux(taille);
-    (0..nombre).map(move |numero| {
+    (numero < nombre).then(|| {
         let longueur = (taille - numero * MORCEAU as u64).min(MORCEAU as u64) as usize;
         Morceau { numero, longueur, dernier: numero + 1 == nombre }
     })
+}
+
+/// La taille écrite sur la clé monte par paliers, de plus en plus larges (Padmé). Un fichier prend au plus 12 % de plus, et sa vraie
+/// taille, qui suffirait souvent à le reconnaître, reste dans l'en-tête chiffré.
+fn rembourrer(taille: u64) -> u64 {
+    let taille = taille.max(PALIER_MIN);
+    let exposant = taille.ilog2();
+    taille.checked_next_multiple_of(1 << (exposant - exposant.ilog2() - 1)).unwrap_or(taille)
 }
 
 fn nombre_de_morceaux(taille: u64) -> u64 {
@@ -541,9 +699,9 @@ fn longueur_chiffree(taille: u64) -> Option<u64> {
 }
 
 /// Le numéro et le drapeau « dernier » sont scellés avec chaque morceau : les échanger, en couper ou en ajouter se voit.
-fn lier(numero: u64, dernier: bool) -> [u8; 17] {
+fn lier(magie: &[u8; 8], numero: u64, dernier: bool) -> [u8; 17] {
     let mut lien = [0u8; 17];
-    lien[..8].copy_from_slice(MAGIE);
+    lien[..8].copy_from_slice(magie);
     lien[8..16].copy_from_slice(&numero.to_le_bytes());
     lien[16] = u8::from(dernier);
     lien
@@ -598,25 +756,14 @@ fn lire_id(entree: &fs::DirEntry, extension: &str) -> Option<[u8; 16]> {
 }
 
 pub(crate) fn ouvrir_source(chemin: &Path) -> Result<(File, Metadata), Erreur> {
-    let infos = fs::symlink_metadata(chemin).map_err(traduire(Erreur::LectureRefusee))?;
-    if infos.is_dir() {
+    if fs::symlink_metadata(chemin).map_err(traduire(Erreur::LectureRefusee))?.is_dir() {
         return Err(Erreur::Dossier);
     }
     // Un raccourci Windows est un fichier ordinaire : le déposer ferait croire que l'original est à l'abri.
-    if !infos.is_file() || chemin.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+    if chemin.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
         return Err(Erreur::PasOrdinaire);
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Le fichier a pu être remplacé depuis : ni lien suivi, ni attente sans fin sur un tube.
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let fichier = options.open(chemin).map_err(traduire(Erreur::LectureRefusee))?;
-    let infos = fichier.metadata().map_err(traduire(Erreur::LectureRefusee))?;
-    if infos.is_file() { Ok((fichier, infos)) } else { Err(Erreur::PasOrdinaire) }
+    disque::ouvrir_ordinaire(chemin).map_err(traduire(Erreur::LectureRefusee))?.ok_or(Erreur::PasOrdinaire)
 }
 
 /// Un fichier en cours d'écriture, sous un nom provisoire. L'abandonner l'efface.
@@ -629,11 +776,7 @@ struct Provisoire {
 
 impl Provisoire {
     fn creer(chemin: PathBuf) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let fichier = Some(options.open(&chemin)?);
+        let fichier = Some(disque::creer_prive(&chemin)?);
         Ok(Self { chemin, fichier, en_attente: 0, nomme: false })
     }
 
@@ -643,22 +786,22 @@ impl Provisoire {
         self.en_attente += octets.len();
         if self.en_attente >= PAS_SYNCHRO {
             self.en_attente = 0;
-            synchroniser(fichier)?;
+            disque::synchroniser(fichier)?;
         }
         Ok(())
     }
 
     /// Écrit tout pour de bon et ferme : Windows renomme mal un fichier encore ouvert.
     fn achever(&mut self) -> io::Result<()> {
-        self.fichier.take().map_or(Ok(()), |fichier| synchroniser(&fichier))
+        self.fichier.take().map_or(Ok(()), |fichier| disque::synchroniser(&fichier))
     }
 
     fn nommer(mut self, arrivee: &Path) -> io::Result<()> {
-        fs::rename(&self.chemin, arrivee)?;
+        disque::remplacer(&self.chemin, arrivee, DEBUT as u64)?;
         self.nomme = true;
         // Le nom aussi doit être écrit : l'utilisateur va peut-être supprimer l'original, puis retirer la clé.
-        let _ = OpenOptions::new().write(true).open(arrivee).and_then(|f| synchroniser(&f));
-        fixer_dossier(arrivee);
+        let _ = OpenOptions::new().write(true).open(arrivee).and_then(|f| disque::synchroniser(&f));
+        disque::fixer_dossier(arrivee);
         Ok(())
     }
 }
@@ -670,25 +813,6 @@ impl Drop for Provisoire {
             // Si la clé est partie, il n'y a plus rien à effacer : `nettoyer` s'en charge à son retour.
             let _ = fs::remove_file(&self.chemin);
         }
-    }
-}
-
-/// Certains volumes, surtout en réseau, refusent la synchronisation complète de macOS mais acceptent l'ordinaire.
-fn synchroniser(fichier: &File) -> io::Result<()> {
-    let complete = fichier.sync_all();
-    #[cfg(target_os = "macos")]
-    if complete.is_err() {
-        use std::os::fd::AsRawFd;
-        // SAFETY : le fichier reste ouvert pendant tout l'appel.
-        return if unsafe { libc::fsync(fichier.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
-    }
-    complete
-}
-
-/// Windows ne sait pas synchroniser un dossier, et certains systèmes de fichiers non plus : c'est une précaution de plus.
-fn fixer_dossier(chemin: &Path) {
-    if cfg!(unix) && let Some(dossier) = chemin.parent() {
-        let _ = File::open(dossier).and_then(|d| synchroniser(&d));
     }
 }
 
@@ -763,7 +887,7 @@ mod tests {
             for dossier in ["ordinateur", "sortie"] {
                 fs::create_dir(racine.path().join(dossier)).unwrap();
             }
-            let reserve = Reserve::new(racine.path().join(DOSSIER), &[7; 32]);
+            let reserve = Reserve::new(racine.path().join(DOSSIER), Some(&[7; 32]), &[8; 32]);
             Self { racine, reserve }
         }
 
@@ -803,7 +927,7 @@ mod tests {
             let original = contenu(taille);
             let fichier = banc.deposer(&format!("essai-{taille}.bin"), &original);
             assert_eq!(fichier.taille, taille as u64);
-            assert_eq!(fs::metadata(banc.chiffre(&fichier)).unwrap().len(), longueur_chiffree(taille as u64).unwrap());
+            assert_eq!(fs::metadata(banc.chiffre(&fichier)).unwrap().len(), longueur_chiffree(rembourrer(taille as u64)).unwrap());
             let sorti = banc.sortir(&fichier).unwrap();
             assert_eq!(sorti.file_name().unwrap().to_str().unwrap(), format!("essai-{taille}.bin"));
             assert!(fs::read(&sorti).unwrap() == original, "{taille} octets : le contenu a changé");
@@ -822,8 +946,10 @@ mod tests {
         let chemin = racine.path().join("coffre.aparte");
         let identite = || crate::session::nouvelle_identite().unwrap();
         let contenu = |identite| {
-            let groupe = Groupe { nom: "Canal".into(), secret: [7; 32], relais: "wss://relais.exemple.fr".into(), inviteur: None };
-            Contenu::nouveau("Norman".into(), identite, groupe)
+            let groupe = Groupe { nom: "Canal".into(), secret: [7; 32], relais: "wss://relais.exemple.fr".into(), inviteur: None, duo: None };
+            let mut contenu = Contenu::nouveau("Norman".into(), identite);
+            contenu.groupes.push(groupe);
+            contenu
         };
         let mut coffre = Coffre::creer(&chemin, "pluie tambour 42", contenu(identite())).unwrap();
         let source = racine.path().join("papiers.txt");
@@ -839,7 +965,7 @@ mod tests {
 
         let autre = Coffre::creer(&racine.path().join("autre.aparte"), "pluie tambour 42", contenu(identite())).unwrap();
         let autre = Reserve::ouvrir(&autre);
-        assert_eq!(autre.lister().unwrap(), Inventaire { fichiers: vec![], illisibles: 1 });
+        assert_eq!(autre.lister().unwrap(), Inventaire { illisibles: 1, ..Inventaire::default() });
         assert_eq!(autre.sortir(&fichier.id, racine.path(), &Suivi::default()), Err(Erreur::Abime));
     }
 
@@ -849,7 +975,7 @@ mod tests {
         let fichier = banc.deposer("plan.bin", &contenu(2 * MIO + 500));
         let sain = fs::read(banc.chiffre(&fichier)).unwrap();
         let bloc = MIO + TAILLE_SCEAU;
-        let zones = [0, 7, 8, 39, 40, 2000, DEBUT - TAILLE_SCEAU, DEBUT - 1, DEBUT, DEBUT + MIO / 2, DEBUT + MIO, DEBUT + bloc, DEBUT + 2 * bloc, sain.len() - 1];
+        let zones = [0, 7, 8, 39, 40, 2000, DEBUT - TAILLE_SCEAU, DEBUT - 1, DEBUT, DEBUT + MIO / 2, DEBUT + MIO, DEBUT + bloc, DEBUT + 2 * bloc, DEBUT + 2 * bloc + 600, sain.len() - 1];
         for place in zones {
             let mut abime = sain.clone();
             abime[place] ^= 1;
@@ -896,8 +1022,106 @@ mod tests {
         for taille in [MIO, 2 * MIO, 4 * MIO] {
             fs::write(banc.chiffre(&fichier), [&sain[..], blocs[2]].concat()).unwrap();
             let mut ouvert = banc.reserve.ouvrir_fichier(&fichier.id).unwrap();
-            (ouvert.entete.taille, ouvert.entier) = (taille as u64, true);
+            (ouvert.entete.taille, ouvert.etendue, ouvert.entier) = (taille as u64, taille as u64, true);
             assert_eq!(ouvert.dechiffrer(&Suivi::default(), |_| Ok(())), Err(Erreur::Abime), "{taille}");
+        }
+    }
+
+    #[test]
+    fn la_taille_sur_la_cle_ne_dit_pas_celle_du_fichier() {
+        let banc = Banc::new();
+        let sur_la_cle = |taille: usize| fs::metadata(banc.chiffre(&banc.deposer("x", &contenu(taille)))).unwrap().len();
+        assert_eq!(sur_la_cle(0), sur_la_cle(16 * 1024));
+        assert_eq!(sur_la_cle(MIO + 1), sur_la_cle(MIO + 30_000));
+        for taille in [0, 1, PALIER_MIN, PALIER_MIN + 1, 1_000_003, 4 << 30, (4 << 30) + 1, 7_777_777_777_777, u64::MAX] {
+            let etendue = rembourrer(taille);
+            assert!(etendue >= taille && (taille < PALIER_MIN || etendue as f64 <= taille as f64 * 1.12), "{taille} donne {etendue}");
+            assert_eq!(rembourrer(etendue), etendue);
+        }
+    }
+
+    #[test]
+    fn echanger_ou_renommer_des_fichiers_se_voit() {
+        let banc = Banc::new();
+        let (contrat, brouillon) = (banc.deposer("contrat.txt", b"vrai"), banc.deposer("brouillon.txt", b"faux"));
+        let sain = fs::read(banc.chiffre(&contrat)).unwrap();
+        fs::copy(banc.chiffre(&brouillon), banc.chiffre(&contrat)).unwrap();
+        assert_eq!(banc.sortir(&contrat), Err(Erreur::Abime));
+        assert_eq!(banc.reserve.lister().unwrap(), Inventaire { fichiers: vec![brouillon.clone()], illisibles: 1, anciens: vec![] });
+        fs::write(banc.chiffre(&contrat), sain).unwrap();
+        assert!(banc.sortir(&contrat).is_ok());
+    }
+
+    /// Le nom disparaît, mais pas les octets : sans le sel, même le bon code ne les relit plus.
+    #[cfg(unix)]
+    #[test]
+    fn un_fichier_supprime_ou_converti_ne_se_recupere_pas() {
+        let banc = Banc::new();
+        let fichier = banc.deposer("plan.txt", b"secret");
+        banc.reserve.ranger_vignette(&fichier.id, &image(), SYSTEME).unwrap();
+        let source = banc.dossier("ordinateur").join("vieux.txt");
+        fs::write(&source, b"vieux secret").unwrap();
+        let ancien = a_l_ancienne(&banc).deposer(&source, &Suivi::default()).unwrap();
+        let poignees = [banc.chiffre(&fichier), banc.reserve.chemin(&fichier.id, VIGNETTE), banc.chiffre(&ancien)].map(|chemin| File::open(chemin).unwrap());
+        banc.reserve.supprimer(&fichier.id).unwrap();
+        banc.reserve.convertir(&ancien.id, &Suivi::default()).unwrap();
+        for mut poignee in poignees {
+            let mut reste = Vec::new();
+            poignee.read_to_end(&mut reste).unwrap();
+            assert!(reste[..DEBUT].iter().all(|octet| *octet == 0), "le sel se lit encore");
+        }
+    }
+
+    /// Une autre fenêtre est en train de finir ce fichier : vidé au lieu d'être supprimé, il serait rangé sans ses clés, donc perdu.
+    #[test]
+    fn le_menage_ne_vide_pas_ce_qu_une_autre_fenetre_ecrit() {
+        let banc = Banc::new();
+        let coffre = banc.dossier(DOSSIER);
+        fs::create_dir(&coffre).unwrap();
+        let (en_cours, orphelin) = (coffre.join(format!("{}.{PROVISOIRE}", "a".repeat(32))), coffre.join(format!("{}.{VIGNETTE}", "b".repeat(32))));
+        let poignees = [&en_cours, &orphelin].map(|chemin| {
+            fs::write(chemin, [7; 2 * DEBUT]).unwrap();
+            File::open(chemin).unwrap()
+        });
+        banc.reserve.nettoyer();
+        assert!(!en_cours.exists() && !orphelin.exists());
+        let debuts = poignees.map(|mut poignee| {
+            let mut debut = [0; DEBUT];
+            poignee.read_exact(&mut debut).unwrap();
+            debut
+        });
+        assert_eq!(debuts, [[7; DEBUT], [0; DEBUT]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_coffre_fort_remplace_par_un_lien_est_refuse() {
+        let banc = Banc::new();
+        let ailleurs = banc.dossier("sortie");
+        let piege = ailleurs.join(format!("{}.{PROVISOIRE}", "d".repeat(32)));
+        fs::write(&piege, b"a quelqu'un d'autre").unwrap();
+        std::os::unix::fs::symlink(&ailleurs, banc.dossier(DOSSIER)).unwrap();
+        banc.reserve.nettoyer();
+        assert!(piege.exists(), "le ménage a suivi le lien");
+        assert_eq!(banc.reserve.lister(), Err(Erreur::DossierDetourne));
+        let source = banc.dossier("ordinateur").join("a.txt");
+        fs::write(&source, b"a").unwrap();
+        assert_eq!(banc.reserve.deposer(&source, &Suivi::default()), Err(Erreur::DossierDetourne));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn un_fichier_telecharge_reste_marque_apres_un_passage_par_la_cle() {
+        let banc = Banc::new();
+        for (nom, telecharge) in [("sur.txt", false), ("telecharge.command", true)] {
+            let source = banc.dossier("ordinateur").join(nom);
+            fs::write(&source, b"echo").unwrap();
+            if telecharge {
+                disque::marquer_internet(&source);
+            }
+            assert_eq!(disque::vient_d_internet(&source), telecharge);
+            let fichier = banc.reserve.deposer(&source, &Suivi::default()).unwrap();
+            assert_eq!(disque::vient_d_internet(&banc.sortir(&fichier).unwrap()), telecharge, "{nom}");
         }
     }
 
@@ -1091,6 +1315,94 @@ mod tests {
             droits(&banc.dossier("sortie"), 0o700);
         }
         assert_eq!(banc.noms(DOSSIER).len(), 1, "un refus a laissé un reste");
+    }
+
+    /// Le même dossier vu par une appli d'avant la 1.4 : elle n'a que la clé d'identité.
+    fn a_l_ancienne(banc: &Banc) -> Reserve {
+        Reserve::new(banc.dossier(DOSSIER), None, &[8; 32])
+    }
+
+    #[test]
+    fn les_anciens_fichiers_passent_a_la_nouvelle_cle() {
+        let banc = Banc::new();
+        let ancienne = a_l_ancienne(&banc);
+        let tailles = [0, 1, MIO - 1, MIO, MIO + 1, 3 * MIO + 12_345];
+        let mut deposes = Vec::new();
+        for taille in tailles {
+            let source = banc.dossier("ordinateur").join(format!("ancien-{taille}.bin"));
+            fs::write(&source, contenu(taille)).unwrap();
+            let fichier = ancienne.deposer(&source, &Suivi::default()).unwrap();
+            ancienne.ranger_vignette(&fichier.id, &image(), SYSTEME).unwrap();
+            deposes.push(fichier);
+        }
+        let recent = banc.deposer("recent.bin", b"recent");
+        let inventaire = banc.reserve.lister().unwrap();
+        assert_eq!((inventaire.fichiers.len(), inventaire.illisibles, inventaire.anciens.len()), (7, 0, 6));
+        assert!(!inventaire.anciens.contains(&recent));
+
+        for (fichier, taille) in deposes.iter().zip(tailles) {
+            assert_eq!(banc.reserve.vignette(&fichier.id), Some(image()), "l'ancien aperçu ne se lit plus");
+            let suivi = Suivi::default();
+            suivi.prevoir(u64::MAX);
+            banc.reserve.convertir_vignette(&fichier.id).unwrap();
+            banc.reserve.convertir(&fichier.id, &suivi).unwrap();
+            assert_eq!(suivi.avancement().0, taille as u64);
+            assert!(*banc.reserve.lire(&fichier.id, u64::MAX, &Suivi::default()).unwrap() == contenu(taille), "{taille} octets : le contenu a changé");
+            assert_eq!(banc.reserve.vignette(&fichier.id), Some(image()));
+            assert_eq!(ancienne.lire(&fichier.id, u64::MAX, &Suivi::default()), Err(Erreur::Abime), "la clé d'identité ouvre encore le fichier");
+            assert_eq!(ancienne.vignette(&fichier.id), None, "la clé d'identité ouvre encore l'aperçu");
+        }
+        let apres = banc.reserve.lister().unwrap();
+        assert_eq!((apres.fichiers, apres.illisibles, apres.anciens), (inventaire.fichiers, 0, vec![]), "un nom ou une date a changé");
+        assert!(banc.noms(DOSSIER).iter().all(|nom| !nom.ends_with(PROVISOIRE)));
+
+        let avant = fs::read(banc.chiffre(&recent)).unwrap();
+        banc.reserve.convertir(&recent.id, &Suivi::default()).unwrap();
+        assert!(fs::read(banc.chiffre(&recent)).unwrap() == avant, "un fichier déjà à jour a été réécrit");
+    }
+
+    #[test]
+    fn une_conversion_interrompue_garde_l_ancien_fichier() {
+        let banc = Banc::new();
+        let ancienne = a_l_ancienne(&banc);
+        let source = banc.dossier("ordinateur").join("film.bin");
+        fs::write(&source, contenu(3 * MIO)).unwrap();
+        let fichier = ancienne.deposer(&source, &Suivi::default()).unwrap();
+        let sain = fs::read(banc.chiffre(&fichier)).unwrap();
+
+        let suivi = Suivi::default();
+        suivi.annuler();
+        assert_eq!(banc.reserve.convertir(&fichier.id, &suivi), Err(Erreur::Annule));
+        let mut abime = sain.clone();
+        *abime.last_mut().unwrap() ^= 1;
+        fs::write(banc.chiffre(&fichier), &abime).unwrap();
+        assert_eq!(banc.reserve.convertir(&fichier.id, &Suivi::default()), Err(Erreur::Abime));
+        assert!(fs::read(banc.chiffre(&fichier)).unwrap() == abime, "un fichier abîmé a été remplacé");
+        fs::write(banc.chiffre(&fichier), &sain).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let droits = |mode| fs::set_permissions(banc.dossier(DOSSIER), fs::Permissions::from_mode(mode)).unwrap();
+            droits(0o500);
+            let refus = banc.reserve.convertir(&fichier.id, &Suivi::default());
+            droits(0o700);
+            assert_eq!(refus, Err(Erreur::CleEnLectureSeule));
+        }
+        assert!(fs::read(banc.chiffre(&fichier)).unwrap() == sain);
+        assert_eq!(banc.noms(DOSSIER).len(), 1, "il reste un morceau : {:?}", banc.noms(DOSSIER));
+        banc.reserve.convertir(&fichier.id, &Suivi::default()).unwrap();
+        banc.reserve.supprimer(&fichier.id).unwrap();
+        assert_eq!(banc.reserve.convertir(&fichier.id, &Suivi::default()), Err(Erreur::Introuvable));
+    }
+
+    /// La clé publique d'un membre est connue de tous ses contacts, et un ordinateur quantique en tire la privée.
+    #[test]
+    fn la_cle_d_identite_ne_suffit_plus_a_lire_le_coffre_fort() {
+        let banc = Banc::new();
+        let fichier = banc.deposer("plan.txt", b"secret");
+        assert_eq!(a_l_ancienne(&banc).lister().unwrap(), Inventaire { illisibles: 1, ..Inventaire::default() });
+        assert_eq!(a_l_ancienne(&banc).lire(&fichier.id, 100, &Suivi::default()), Err(Erreur::Abime));
     }
 
     fn image() -> Vignette {

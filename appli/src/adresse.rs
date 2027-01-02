@@ -45,6 +45,12 @@ impl Adresse {
         std::iter::once(prefixe).chain((0..suite.len()).step_by(4).map(|i| &suite[i..suite.len().min(i + 4)])).map(str::to_owned).collect()
     }
 
+    /// Pour quelqu'un dont on ne connaît encore que l'adresse.
+    pub fn en_guise_de_nom(&self) -> String {
+        let texte = self.to_string();
+        format!("{}…{}", &texte[..DEBUT], &texte[texte.len() - 4..])
+    }
+
     /// Le début et la fin, pour s'y retrouver dans une liste. Trop court pour servir de preuve.
     pub fn courte(&self) -> String {
         let entiere = self.to_string();

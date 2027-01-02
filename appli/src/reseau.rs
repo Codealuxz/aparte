@@ -1,9 +1,12 @@
 //! Le lien avec le relais. Tourne dans son propre fil et parle à l'interface par messages.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -12,19 +15,30 @@ use eframe::egui::ColorImage;
 use serde::Deserialize;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Error as ErreurWs, HandshakeError, Message as Trame, WebSocket};
+use tungstenite::{Connector, Error as ErreurWs, HandshakeError, Message as Trame, WebSocket};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::adresse::Adresse;
 use crate::photo;
 use crate::pseudo::nettoyer_pseudo;
 use crate::salon;
-use crate::session::{MORCEAU, Paquet, Recu, Reference, Session, SessionRompue};
+use crate::session::{MORCEAU, Paquet, Recu, Reference, Session, SessionRompue, appel_trop_ancien};
 
 const DELAI_CONNEXION: Duration = Duration::from_secs(8);
 const ATTENTE_LECTURE: Duration = Duration::from_millis(40);
+/// Le temps qu'une seule lecture peut prendre, quoi que le relais envoie.
+const TOUR: Duration = Duration::from_millis(250);
+/// Un nom de relais a rarement plus d'une adresse de chaque sorte.
+const ADRESSES_MAX: usize = 4;
 /// Le relais envoie un ping toutes les 25 s : au-delà de trois absences, le lien est mort.
 const SILENCE_MAX: Duration = Duration::from_secs(80);
+/// Une connexion morte reste annoncée jusqu'à 50 s par le relais : avant, un silence ne veut rien dire.
+const SILENCE_APPEL: Duration = Duration::from_secs(60);
+/// Un membre qui a ouvert sa session a déjà tout pour dire son nom.
+const SILENCE_BONJOUR: Duration = Duration::from_secs(20);
+/// Un lien mort tient jusqu'à 80 s : en dessous, un retard peut être honnête.
+const RETARD_MAX: Duration = Duration::from_secs(90);
 const REPRISES: [u64; 5] = [1, 2, 5, 10, 20];
 const TAILLE_MAX_TRAME: usize = 64 * 1024;
 const TAILLE_ID: usize = 8;
@@ -55,12 +69,32 @@ const DUREE_IMAGE: Duration = Duration::from_secs(180);
 
 pub type IdMembre = [u8; TAILLE_ID];
 
+/// TLS 1.3 seulement : un échange de clés hybride, X25519 avec ML-KEM-768, n'existe pas avant. Un relais qui ne le connaît pas
+/// reste accepté, car les messages ont déjà leur propre protection.
+static TLS: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
+    let racines = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let fournisseur = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let reglages = rustls::ClientConfig::builder_with_provider(fournisseur).with_protocol_versions(&[&rustls::version::TLS13]).expect("TLS 1.3 est compilé");
+    Arc::new(reglages.with_root_certificates(racines).with_no_client_auth())
+});
+
 #[derive(Clone)]
 pub struct Acces {
     pub relais: String,
     pub secret: Zeroizing<[u8; 32]>,
     pub cle_privee: Zeroizing<[u8; 32]>,
     pub pseudo: String,
+    /// Rien pour un groupe, où toute personne invitée entre.
+    pub place: Option<Place>,
+}
+
+/// La place de l'autre dans une discussion à deux. Une fois prise, aucune autre clé ne passe : l'invitation ne sert qu'une fois.
+#[derive(Clone)]
+pub struct Place {
+    /// Une copie de sa propre clé USB ne doit pas prendre la place de l'autre.
+    pub moi: [u8; 32],
+    /// Libre tant qu'il n'y a pas d'adresse.
+    pub attendu: Option<Adresse>,
 }
 
 pub enum Ordre {
@@ -90,6 +124,14 @@ pub enum Evenement {
     /// Ce membre a envoyé une trame illisible : sa session est fermée, pas celles des autres.
     Rompu { id: IdMembre },
     TropBavard { id: IdMembre },
+    /// Quelqu'un du groupe ne peut pas nous parler, sans doute parce que son aparte est trop ancien.
+    Incompatible,
+    /// Quelqu'un a l'invitation, mais refuse de dire son nom.
+    Muet,
+    /// Quelqu'un d'autre se sert de l'invitation d'une discussion à deux. Il n'a rien reçu, pas même un nom.
+    Intrus,
+    /// Le dernier message de ce membre a été retenu en chemin.
+    Retard { id: IdMembre, duree: Duration },
     Message { de: IdMembre, id: u64, texte: String, reponse: Option<Reference>, chiffre: Vec<u8> },
     Parti { id: u64, chiffre: Vec<u8>, destinataires: Vec<IdMembre> },
     Recu { de: IdMembre, id: u64 },
@@ -112,11 +154,6 @@ pub struct Reseau {
 
 impl Reseau {
     pub fn demarrer(acces: Acces, reveiller: impl Fn() + Send + 'static) -> Self {
-        static TLS: Once = Once::new();
-        TLS.call_once(|| {
-            // Une erreur ici signifie qu'un fournisseur est déjà en place : rien à faire.
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        });
         let (ordres, ordres_recus) = mpsc::channel();
         let (emetteur, evenements) = mpsc::channel();
         std::thread::spawn(move || {
@@ -129,6 +166,9 @@ impl Reseau {
                 envois: VecDeque::new(),
                 a_effacer: HashSet::new(),
                 supprimes: VecDeque::new(),
+                incompatible: false,
+                muet: false,
+                intrus: false,
             }
             .tourner()
         });
@@ -198,6 +238,13 @@ struct Membre {
     gestes: bool,
     debit: Debit,
     averti: bool,
+    /// Il était là avant nous : c'est à nous de l'appeler, puis de dire bonjour les premiers.
+    deja_la: bool,
+    /// Depuis quand notre appel attend sa réponse.
+    appele: Option<Instant>,
+    /// Depuis quand la session est ouverte.
+    ouverte: Option<Instant>,
+    retard_dit: bool,
     dus: VecDeque<Paquet>,
     reception: Option<Reception>,
 }
@@ -211,9 +258,27 @@ impl Membre {
         self.dus.push_back(paquet);
     }
 
+    /// Une fois par session : l'âge annoncé vient du membre, qui noierait sinon les vraies alertes sous de fausses.
+    fn retard_a_dire(&mut self, duree: Duration) -> bool {
+        duree > RETARD_MAX && self.cle.is_some() && !std::mem::replace(&mut self.retard_dit, true)
+    }
+
     fn new(session: Session) -> Self {
         let debit = Debit::new(MESSAGES_RESERVE, MESSAGES_PAR_SECONDE);
-        Self { session, cle: None, images: false, gestes: false, debit, averti: false, dus: VecDeque::new(), reception: None }
+        Self {
+            session,
+            cle: None,
+            images: false,
+            gestes: false,
+            debit,
+            averti: false,
+            deja_la: false,
+            appele: None,
+            ouverte: None,
+            retard_dit: false,
+            dus: VecDeque::new(),
+            reception: None,
+        }
     }
 }
 
@@ -269,11 +334,36 @@ impl From<ErreurWs> for Fin {
     }
 }
 
-type Prise = WebSocket<MaybeTlsStream<TcpStream>>;
+/// Une lecture s'arrête à l'heure dite. Sinon, un relais qui envoie des miettes sans fin garderait le fil pour lui : verrouiller
+/// n'arrêterait plus rien, et les clés resteraient en mémoire.
+#[derive(Debug)]
+struct Flux {
+    prise: TcpStream,
+    limite: Rc<Cell<Instant>>,
+}
+
+impl Read for Flux {
+    fn read(&mut self, tampon: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.limite.get() { Err(ErrorKind::WouldBlock.into()) } else { self.prise.read(tampon) }
+    }
+}
+
+impl Write for Flux {
+    fn write(&mut self, octets: &[u8]) -> std::io::Result<usize> {
+        self.prise.write(octets)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.prise.flush()
+    }
+}
+
+type Prise = WebSocket<MaybeTlsStream<Flux>>;
 
 /// La connexion au relais, qui compte ce qu'elle envoie.
 struct Ligne {
     prise: Prise,
+    limite: Rc<Cell<Instant>>,
     debit: Debit,
     poignees: Debit,
     accueillie: bool,
@@ -301,6 +391,10 @@ struct Moteur {
     envois: VecDeque<Envoi>,
     a_effacer: HashSet<[u8; 32]>,
     supprimes: VecDeque<u64>,
+    /// Déjà dit : le répéter à chaque reconnexion noierait le fil.
+    incompatible: bool,
+    muet: bool,
+    intrus: bool,
 }
 
 impl Moteur {
@@ -310,12 +404,12 @@ impl Moteur {
             self.interface.dire(Evenement::Lien(Lien::Connexion));
             let mut connecte_a = None;
             let fin = match self.connecter() {
-                Ok(prise) => {
+                Ok((prise, limite)) => {
                     connecte_a = Some(Instant::now());
                     self.interface.dire(Evenement::Lien(Lien::Connecte));
                     let debit = Debit::new(TRAMES_RESERVE, TRAMES_PAR_SECONDE);
                     let poignees = Debit::new(POIGNEES_RESERVE, POIGNEES_PAR_SECONDE);
-                    let mut ligne = Ligne { prise, debit, poignees, accueillie: false };
+                    let mut ligne = Ligne { prise, limite, debit, poignees, accueillie: false };
                     let fin = self.converser(&mut ligne);
                     let _ = ligne.prise.close(None);
                     let _ = ligne.prise.flush();
@@ -358,31 +452,34 @@ impl Moteur {
         }
     }
 
-    fn connecter(&self) -> Result<Prise, String> {
+    fn connecter(&self) -> Result<(Prise, Rc<Cell<Instant>>), String> {
         let adresse = format!("{}/salon/{}", self.acces.relais, salon::identifiant(&self.acces.secret));
         let url = Url::parse(&adresse).map_err(|_| "The relay address isn't valid.".to_owned())?;
         let cibles = url.socket_addrs(|| None).map_err(|_| "Can't find the relay. Check your internet connection.".to_owned())?;
         let flux = cibles
             .iter()
+            .take(ADRESSES_MAX)
             .find_map(|cible| TcpStream::connect_timeout(cible, DELAI_CONNEXION).ok())
             .ok_or("The relay isn't responding.")?;
         let regler = |lecture| flux.set_read_timeout(Some(lecture)).and_then(|()| flux.set_write_timeout(Some(DELAI_CONNEXION)));
         regler(DELAI_CONNEXION).map_err(|e| e.to_string())?;
         flux.set_nodelay(true).map_err(|e| e.to_string())?;
-        let copie = flux.try_clone().map_err(|e| e.to_string())?;
+        let limite = Rc::new(Cell::new(Instant::now() + 2 * DELAI_CONNEXION));
+        let copie = Flux { prise: flux.try_clone().map_err(|e| e.to_string())?, limite: limite.clone() };
 
         let reglages = WebSocketConfig::default().max_message_size(Some(TAILLE_MAX_TRAME)).max_frame_size(Some(TAILLE_MAX_TRAME));
-        let (prise, _) = tungstenite::client_tls_with_config(adresse, copie, Some(reglages), None).map_err(|e| match e {
+        let (prise, _) = tungstenite::client_tls_with_config(adresse, copie, Some(reglages), Some(Connector::Rustls(TLS.clone()))).map_err(|e| match e {
             HandshakeError::Failure(erreur) => expliquer(&erreur),
             HandshakeError::Interrupted(_) => "The relay is taking too long to respond.".to_owned(),
         })?;
         regler(ATTENTE_LECTURE).map_err(|e| e.to_string())?;
-        Ok(prise)
+        Ok((prise, limite))
     }
 
     fn converser(&mut self, ligne: &mut Ligne) -> Fin {
         let mut dernier_signe = Instant::now();
         loop {
+            ligne.limite.set(Instant::now() + TOUR);
             match ligne.prise.read() {
                 Ok(trame) => {
                     dernier_signe = Instant::now();
@@ -390,7 +487,7 @@ impl Moteur {
                         return fin;
                     }
                 }
-                Err(ErreurWs::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(ErreurWs::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(erreur) => return erreur.into(),
             }
             if dernier_signe.elapsed() > SILENCE_MAX {
@@ -407,6 +504,12 @@ impl Moteur {
                     Err(TryRecvError::Disconnected) => return Fin::Voulue,
                 }
             }
+            if self.membres.values().any(|m| m.appele.is_some_and(|depuis| depuis.elapsed() > SILENCE_APPEL)) {
+                self.signaler_incompatible();
+            }
+            if self.membres.values().any(|m| m.cle.is_none() && m.ouverte.is_some_and(|depuis| depuis.elapsed() > SILENCE_BONJOUR)) {
+                self.signaler_muet();
+            }
             if let Err(fin) = self.accuser(ligne).and_then(|()| self.avancer_image(ligne)) {
                 return fin;
             }
@@ -420,7 +523,7 @@ impl Moteur {
                     ligne.accueillie = true;
                     for id in presents.iter().filter_map(|id| lire_id(id)).take(MEMBRES_MAX) {
                         let Ok((session, appel)) = Session::appeler(&self.acces.cle_privee, &self.partagee) else { continue };
-                        self.membres.insert(id, Membre::new(session));
+                        self.membres.insert(id, Membre { deja_la: true, appele: Some(Instant::now()), ..Membre::new(session) });
                         ligne.poster(id, &appel)?;
                     }
                 }
@@ -453,6 +556,7 @@ impl Moteur {
         let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
         match membre.session.recevoir(chiffre) {
             Ok(Recu::Poignee { reponse, ouverte }) => {
+                membre.appele = None;
                 if let Some(reponse) = reponse {
                     if !ligne.poignees.prendre() {
                         self.membres.remove(&id);
@@ -461,17 +565,34 @@ impl Moteur {
                     ligne.poster(id, &reponse)?;
                 }
                 if ouverte {
-                    let bonjour = bonjour(&self.acces.pseudo);
-                    ligne.envoyer(id, membre, &bonjour)?;
+                    membre.ouverte = Some(Instant::now());
+                    let cle = membre.session.cle_distante();
+                    if !self.admettre(id, cle) {
+                        return Ok(());
+                    }
+                    let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
+                    // Celui qui arrive se présente d'abord : avec l'invitation seule, on ne peut pas écouter les noms sans donner le sien.
+                    if membre.deja_la {
+                        ligne.envoyer(id, membre, &bonjour(&self.acces.pseudo))?;
+                    }
                 }
             }
-            Ok(Recu::Paquet(paquet)) => self.recevoir(ligne, id, paquet, chiffre)?,
+            Ok(Recu::Paquet(paquet)) => {
+                let duree = membre.session.retard();
+                let nouveau = membre.retard_a_dire(duree);
+                self.recevoir(ligne, id, paquet, chiffre)?;
+                if nouveau {
+                    self.interface.dire(Evenement::Retard { id, duree });
+                }
+            }
             Ok(Recu::Inconnu) => {}
             // Sans poignée de main réussie, c'est un inconnu qui n'a pas le secret : on l'ignore.
             // Sinon, seule sa session tombe : un membre ne doit pas pouvoir nous couper des autres.
             Err(SessionRompue) => {
                 if self.membres.remove(&id).is_some_and(|m| m.cle.is_some()) {
                     self.interface.dire(Evenement::Rompu { id });
+                } else if appel_trop_ancien(chiffre, &self.acces.cle_privee, &self.partagee) {
+                    self.signaler_incompatible();
                 }
             }
         }
@@ -524,12 +645,43 @@ impl Moteur {
         Ok(())
     }
 
+    /// Écarte un membre qui n'a pas sa place dans une discussion à deux, avant de rien lui dire.
+    fn admettre(&mut self, id: IdMembre, cle: Option<[u8; 32]>) -> bool {
+        let (Some(place), Some(cle)) = (&self.acces.place, cle) else { return true };
+        let copie = cle == place.moi;
+        if !copie && place.attendu.is_none_or(|attendu| attendu == Adresse::de_cle(&cle)) {
+            return true;
+        }
+        self.membres.remove(&id);
+        if !copie && !std::mem::replace(&mut self.intrus, true) {
+            self.interface.dire(Evenement::Intrus);
+        }
+        false
+    }
+
     fn saluer(&mut self, ligne: &mut Ligne, id: IdMembre, pseudo: &str, images: bool, gestes: bool) -> Result<(), Fin> {
         let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
-        let (Some(pseudo), Some(cle)) = (nettoyer_pseudo(pseudo), membre.session.cle_distante()) else { return Ok(()) };
+        // La place a pu être prise depuis la poignée de main.
+        let cle = membre.session.cle_distante();
+        if !self.admettre(id, cle) {
+            return Ok(());
+        }
+        let Some(membre) = self.membres.get_mut(&id) else { return Ok(()) };
+        let (Some(pseudo), Some(cle)) = (nettoyer_pseudo(pseudo), membre.session.cle_distante()) else {
+            if membre.cle.is_none() {
+                self.signaler_muet();
+            }
+            return Ok(());
+        };
+        if let Some(place) = &mut self.acces.place {
+            place.attendu = Some(Adresse::de_cle(&cle));
+        }
         let premier = membre.cle.replace(cle).is_none();
         (membre.images, membre.gestes) = (images, gestes);
         if premier {
+            if !membre.deja_la {
+                ligne.envoyer(id, membre, &bonjour(&self.acces.pseudo))?;
+            }
             if self.a_effacer.contains(&cle) {
                 ligne.envoyer(id, membre, &Paquet::Effacer)?;
                 // Une ancienne version ne confirme jamais : un seul envoi, sinon chaque retour effacerait tout.
@@ -708,6 +860,18 @@ impl Moteur {
         Ok((destinataires, chiffre))
     }
 
+    fn signaler_incompatible(&mut self) {
+        if !std::mem::replace(&mut self.incompatible, true) {
+            self.interface.dire(Evenement::Incompatible);
+        }
+    }
+
+    fn signaler_muet(&mut self) {
+        if !std::mem::replace(&mut self.muet, true) {
+            self.interface.dire(Evenement::Muet);
+        }
+    }
+
     fn oublier(&mut self, id: IdMembre) {
         if self.membres.remove(&id).is_some_and(|m| m.cle.is_some()) {
             self.interface.dire(Evenement::Depart { id });
@@ -733,7 +897,7 @@ fn lire_id(texte: &str) -> Option<IdMembre> {
 fn expliquer(erreur: &ErreurWs) -> String {
     match erreur {
         ErreurWs::Http(reponse) => match reponse.status().as_u16() {
-            409 => "This group is full.".into(),
+            409 => "This chat is full.".into(),
             429 => "Too many connections from this network. Try again in a moment.".into(),
             404 => "This server isn't an aparte relay.".into(),
             code => format!("The relay refused the connection (error {code})."),
@@ -743,5 +907,37 @@ fn expliquer(erreur: &ErreurWs) -> String {
             "The relay's certificate isn't valid. This network may be intercepting connections.".into()
         }
         _ => "The connection to the relay was lost.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_retard_ne_se_dit_qu_une_fois_par_membre() {
+        let mut membre = Membre::new(Session::attendre(&[1; 32], &[2; 32]).unwrap());
+        let (court, long) = (RETARD_MAX, RETARD_MAX + Duration::from_secs(1));
+        assert!(!membre.retard_a_dire(long), "un inconnu fait parler l'appli");
+        membre.cle = Some([3; 32]);
+        assert_eq!([court, long, court, long, long].map(|duree| membre.retard_a_dire(duree)), [false, true, false, false, false]);
+    }
+
+    #[test]
+    fn le_tls_propose_d_abord_un_echange_hybride() {
+        let propose: Vec<_> = TLS.crypto_provider().kx_groups.iter().map(|groupe| groupe.name()).collect();
+        assert_eq!(propose[0], rustls::NamedGroup::X25519MLKEM768, "{propose:?}");
+    }
+
+    #[test]
+    #[ignore = "passe par le relais en ligne"]
+    fn le_relais_en_ligne_accepte_l_echange_hybride() {
+        let mut lien = rustls::ClientConnection::new(TLS.clone(), "aparte.codealuxz.fr".try_into().unwrap()).unwrap();
+        let mut flux = TcpStream::connect("aparte.codealuxz.fr:443").unwrap();
+        while lien.is_handshaking() {
+            lien.complete_io(&mut flux).unwrap();
+        }
+        assert_eq!(lien.negotiated_key_exchange_group().unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(lien.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
     }
 }

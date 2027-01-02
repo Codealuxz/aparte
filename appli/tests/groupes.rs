@@ -10,7 +10,6 @@ use aparte::coffre::{Coffre, GROUPES_MAX};
 use aparte::reseau::{Evenement, Lien, Ordre, Reseau};
 use aparte::session::{Paquet, Reference};
 use aparte::ui::Ecran;
-use aparte::ui::conversation::Conversation;
 use commun::*;
 use eframe::egui::Key;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -44,7 +43,7 @@ fn grouper(dossier: &Path, noms: &[&str], largeur: f32) -> (Banc, Vec<Ligne>) {
         reseaux.push(reseau);
         lignes.push((evenements, ordres));
     }
-    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseaux(&banc.ctx, coffre, reseaux)));
+    banc.state_mut().ecran = Ecran::Conversation(Box::new(discuter(&banc.ctx, coffre, reseaux)));
     banc.input_mut().focused = true;
     banc.run_steps(4);
     (banc, lignes)
@@ -134,17 +133,17 @@ fn creer_rejoindre_renommer_et_quitter() {
     assert_eq!(cree.contenu.groupes.iter().map(|g| g.nom.as_str()).collect::<Vec<_>>(), ["Canal", "canal 2"]);
     assert_ne!(cree.contenu.groupes[0].secret, cree.contenu.groupes[1].secret);
 
-    let invitation = aparte::salon::Invitation { secret: [9; 32], inviteur: aparte::adresse::Adresse([5; 20]), relais: "ws://127.0.0.1:9".into(), nom: Some("Les Tanneurs".into()) }.ecrire();
-    for attendu in [3, 3] {
-        banc.get_by_label("New group").click();
+    let invitation = aparte::salon::Invitation { secret: [9; 32], inviteur: aparte::adresse::Adresse([5; 20]), relais: "ws://127.0.0.1:9".into(), nom: Some("Les Tanneurs".into()), a_deux: false }.ecrire();
+    for (bouton, attendu) in [("Join", 3), ("Open", 3)] {
+        banc.get_by_label("All groups").click();
         banc.run_steps(3);
         banc.get_by_label("Join with an invite").click();
         banc.run_steps(3);
         taper(&mut banc, "Invite", &invitation);
-        banc.get_by_label_contains("“Les Tanneurs”. This group goes through ws://127.0.0.1:9");
+        banc.get_by_label_contains(if bouton == "Join" { "“Les Tanneurs”. This group goes through ws://127.0.0.1:9" } else { "“Les Tanneurs”. You're already in this group." });
         avancer(&mut banc, Duration::from_millis(300));
         apercu(&mut banc, "63-groupe-rejoindre");
-        banc.get_by_label("Join group").click();
+        banc.get_by_label(bouton).click();
         banc.run_steps(3);
         assert_eq!(relire(dossier.path()).contenu.groupes.len(), attendu, "la même invitation ne doit pas compter deux fois");
     }
@@ -167,16 +166,25 @@ fn creer_rejoindre_renommer_et_quitter() {
     assert_eq!(relire(dossier.path()).contenu.groupes.len(), 2);
     assert!(banc.query_by_label_contains("les tanneurs").is_none());
 
+    banc.get_by_label_contains("Group canal 2").click();
+    banc.run_steps(3);
     banc.get_by_label("Manage canal 2").click();
     banc.run_steps(3);
     banc.get_by_label("Leave group").click();
     banc.run_steps(3);
     banc.get_by_label("Leave for good").click();
     banc.run_steps(3);
+    // Le dernier groupe se quitte comme les autres.
+    banc.get_by_label("Group Canal").click();
+    banc.run_steps(3);
     banc.get_by_label("Manage Canal").click();
     banc.run_steps(3);
-    banc.get_by_label_contains("This is your only group.");
-    assert!(banc.query_by_label("Leave group").is_none());
+    banc.get_by_label("Leave group").click();
+    banc.run_steps(3);
+    banc.get_by_label("Leave for good").click();
+    banc.run_steps(3);
+    banc.get_by_label("No groups yet");
+    assert!(relire(dossier.path()).contenu.groupes.is_empty());
 }
 
 #[test]
@@ -209,11 +217,13 @@ fn dix_groupes_au_plus_et_en_petit() {
     lignes[0].0.send(message(1, "Le portail côté canal est ouvert jusqu'à 21 h.")).unwrap();
     avancer(&mut banc, Duration::from_millis(900));
     apercu(&mut banc, "66-petit-groupes");
-    banc.get_by_label("Manage Groupe 0, 4 people here");
+    banc.get_by_label("Manage Groupe 0");
+    banc.get_by_label("4 people here");
     banc.get_by_label("Groupe 1, 1 unread, 1 ping").click();
     banc.run_steps(3);
     banc.get_by_label("@everyone venez");
-    banc.get_by_label("Manage Groupe 1, 2 people here");
+    banc.get_by_label("Manage Groupe 1");
+    banc.get_by_label("2 people here");
     // Derrière un autre onglet, même le groupe ouvert garde ses messages non lus.
     banc.get_by_label("Settings").click();
     banc.run_steps(3);

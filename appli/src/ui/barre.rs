@@ -74,7 +74,7 @@ fn bouton(ui: &Ui, place: Rect, action: Action, agrandie: bool) -> Response {
     let fond = NOIR.lerp_to_gamma(fond, survol);
     ui.painter().rect_filled(place, 0.0, fond);
     let trait_fin = trait_net(ui.ctx(), GRIS.lerp_to_gamma(encre, survol));
-    let (cote, pixel) = (pixels_entiers(ui.ctx(), 10.0), 1.0 / ui.pixels_per_point());
+    let cote = pixels_entiers(ui.ctx(), 10.0);
     let signe = Rect::from_min_size((place.center() - vec2(cote, cote) / 2.0).round_to_pixels(ui.pixels_per_point()), vec2(cote, cote));
     match action {
         Action::Reduire => drop(ui.painter().hline(signe.x_range(), signe.center().y, trait_fin)),
@@ -86,10 +86,15 @@ fn bouton(ui: &Ui, place: Rect, action: Action, agrandie: bool) -> Response {
         }
         Action::Agrandir => drop(ui.painter().rect_stroke(signe, 0.0, trait_fin, StrokeKind::Inside)),
         Action::Fermer => {
-            // D'un centre de pixel à l'autre : la diagonale reste nette jusqu'au bout.
-            let croix = signe.shrink(pixel / 2.0);
-            ui.painter().line_segment([croix.left_top(), croix.right_bottom()], trait_fin);
-            ui.painter().line_segment([croix.right_top(), croix.left_bottom()], trait_fin);
+            // En escalier, comme les icônes : une vraie diagonale serait lissée, donc floue à côté d'elles.
+            let case = vec2(trait_fin.width, trait_fin.width);
+            let marches = (cote / case.x).round() as usize;
+            for marche in 0..marches {
+                let (x, y) = (marche as f32 * case.x, (marches - 1 - marche) as f32 * case.x);
+                for y in [x, y] {
+                    ui.painter().rect_filled(Rect::from_min_size(signe.min + vec2(x, y), case), 0.0, trait_fin.color);
+                }
+            }
         }
     }
     reponse

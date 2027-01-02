@@ -10,7 +10,6 @@ use aparte::coffre::{Coffre, Contenu};
 use aparte::reseau::{Evenement, Lien, Reseau};
 use aparte::ui::Ecran;
 use aparte::ui::annonce::TAILLE;
-use aparte::ui::conversation::Conversation;
 use commun::*;
 use eframe::egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::kittest::Queryable;
@@ -36,7 +35,7 @@ fn absent(dossier: &Path, regler: impl Fn(&mut Contenu)) -> (Banc, Sender<Evenem
     let coffre = Coffre::creer(&dossier.join("coffre.aparte"), CODE, initial).unwrap();
     let mut banc = lancer(dossier, LARGEUR, 720.0);
     let (reseau, evenements, _) = Reseau::factice();
-    banc.state_mut().ecran = Ecran::Conversation(Box::new(Conversation::avec_reseaux(&banc.ctx, coffre, vec![reseau])));
+    banc.state_mut().ecran = Ecran::Conversation(Box::new(discuter(&banc.ctx, coffre, vec![reseau])));
     evenements.send(Evenement::Lien(Lien::Connecte)).unwrap();
     evenements.send(arrivee(1, "Élise")).unwrap();
     evenements.send(arrivee(2, "Zina")).unwrap();
@@ -106,7 +105,7 @@ fn un_message_supprime_ou_brule_ne_se_lit_plus() {
         let images = ["Rendez-vous au portail du canal", "Non."].map(|texte| {
             let dossier = tempfile::tempdir().unwrap();
             let (mut banc, evenements) = absent(dossier.path(), |_| {});
-            evenements.send(message(1, texte)).unwrap();
+            evenements.send(numerote(1, 1, texte)).unwrap();
             banc.run_steps(3);
             evenements.send(evenement.clone()).unwrap();
             banc.run_steps(3);

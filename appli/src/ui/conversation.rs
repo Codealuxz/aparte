@@ -1,4 +1,4 @@
-//! L'écran une fois le coffre ouvert : les trois onglets, et celui des messages avec ses groupes, ses présents et sa saisie.
+//! L'écran une fois le coffre ouvert : les trois onglets, et celui des messages avec ses personnes, ses groupes et sa saisie.
 
 use std::ops::Range;
 use std::time::{Duration, Instant, SystemTime};
@@ -6,23 +6,24 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    self, Align, Align2, CursorIcon, Event, Frame, Key, KeyboardShortcut, Margin, Modifiers, Order, Panel, Rect, RichText, ScrollArea, Sense, TextEdit,
+    self, Align, Align2, Color32, CursorIcon, Event, Frame, Key, KeyboardShortcut, Margin, Modifiers, Order, Panel, Rect, RichText, ScrollArea, Sense, TextEdit,
     Ui, UiBuilder, WidgetInfo, Role, pos2, vec2,
 };
 
+use super::accueil::{self, Lieu, Pages, compter, ecrire_nom, en_tete, est_etroit};
 use super::annonce::{Annonces, Origine, Quoi, a_le_clavier};
 use super::barre::{self, deplacer_fenetre};
-use super::cadre::{self, LARGEUR_COTE, LARGEUR_DEUX_COLONNES, LARGEUR_ETROITE, Noms, Onglet, peindre_compte, sans_trait};
+use super::cadre::{self, LARGEUR_COTE, LARGEUR_DEUX_COLONNES, LARGEUR_ETROITE, Noms, Onglet, Signe, dire_attente, peindre_compte, sans_trait};
 use super::coffre_fort::CoffreFort;
 use super::billet::{BORD, Marge, peindre_extrait};
 use super::fil::{Fil, Present, connecter};
 use super::images::Images;
 use super::matrice::{TAILLE_NOM, peindre_empreinte, peindre_nom};
-use super::panneaux::{Panneau, Situation, Suite};
+use super::panneaux::{self, Panneau, Situation, Suite};
 use super::reglages::Reglages;
 use super::theme::*;
 use crate::adresse::Adresse;
-use crate::coffre::{Coffre, Contenu};
+use crate::coffre::{Coffre, Contenu, Groupe};
 use crate::mentions;
 use crate::photo::Source;
 use crate::pseudo::TOUS;
@@ -60,7 +61,8 @@ pub struct Conversation {
     pub coffre: Coffre,
     /// Dans le même ordre que les groupes du coffre.
     fils: Vec<Fil>,
-    actif: usize,
+    lieu: Lieu,
+    pages: Pages,
     page: Page,
     panneau: Option<Panneau>,
     reglages: Reglages,
@@ -95,14 +97,17 @@ impl Conversation {
     pub fn avec_reseaux(ctx: &egui::Context, coffre: Coffre, reseaux: Vec<Reseau>) -> Self {
         reduire_animations(ctx, coffre.contenu.animations_reduites);
         assert_eq!(coffre.contenu.groupes.len(), reseaux.len(), "un lien par groupe");
+        // Les fichiers d'une ancienne version n'attendent pas que l'onglet soit ouvert.
+        let coffre_fort = coffre.contenu.fichiers_a_convertir.then(|| Box::new(CoffreFort::new(ctx, &coffre)));
         Self {
             reglages: Reglages::new(&coffre),
+            fils: coffre.contenu.groupes.iter().zip(reseaux).map(|(groupe, reseau)| Fil::new(reseau, groupe.a_deux())).collect(),
+            lieu: Lieu::Accueil,
+            pages: Pages::default(),
             coffre,
-            fils: reseaux.into_iter().map(Fil::new).collect(),
-            actif: 0,
             page: Page::default(),
             panneau: None,
-            coffre_fort: None,
+            coffre_fort,
             derniere_action: Activite::maintenant(),
             annonces: Annonces::default(),
             choix_ping: 0,
@@ -110,9 +115,21 @@ impl Conversation {
         }
     }
 
-    /// Le groupe à l'écran.
-    pub fn fil(&self) -> &Fil {
-        &self.fils[self.actif]
+    /// La discussion à l'écran, s'il y en a une.
+    pub fn fil(&self) -> Option<&Fil> {
+        self.ouvert().map(|rang| &self.fils[rang])
+    }
+
+    pub fn lieu(&self) -> Lieu {
+        self.lieu
+    }
+
+    fn ouvert(&self) -> Option<usize> {
+        if let Lieu::Fil(rang) = self.lieu { Some(rang) } else { None }
+    }
+
+    pub fn coffre(&self) -> &Coffre {
+        &self.coffre
     }
 
     pub fn montrer(&mut self, ui: &mut Ui) -> Sortie {
@@ -140,25 +157,44 @@ impl Conversation {
         if let Some(secret) = self.annonces.montrer(ui.ctx())
             && let Some(rang) = self.coffre.contenu.groupes.iter().position(|g| g.secret == secret)
         {
-            self.changer_groupe(ui.ctx(), rang);
+            self.aller(ui.ctx(), Lieu::Fil(rang));
         }
         if verrouiller { Sortie::Verrouiller(None) } else { Sortie::Rester }
     }
 
     fn messages(&mut self, ui: &mut Ui, large: bool) {
-        if large {
-            cadre::colonne(ui, |ui| self.cote(ui));
-        } else {
-            cadre::bandeau(ui, |ui| self.bandeau(ui));
+        // Celui qu'on attendait est venu puis reparti : sa discussion dit la suite mieux que l'invitation.
+        if let Lieu::Attente(rang) = self.lieu
+            && !self.coffre.contenu.groupes[rang].en_attente()
+            && self.fils[rang].presents.is_empty()
+        {
+            self.aller(ui.ctx(), Lieu::Fil(rang));
         }
-        cadre::entete(ui, |ui, place| self.entete(ui, place, large));
-        sans_trait(Panel::bottom("saisie")).show(ui, |ui| self.composer(ui));
-        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-            let attentif = self.attentif(ui);
-            if let Some(panneau) = self.fils[self.actif].montrer(ui, &self.coffre, self.actif, attentif) {
-                self.panneau = Some(panneau);
-            }
-        });
+        let suite = if large { cadre::colonne(ui, |ui| self.cote(ui)) } else { cadre::bandeau(ui, |ui| self.bandeau(ui)) };
+        let attentif = self.attentif(ui);
+        let contenu = &self.coffre.contenu;
+        let choix = match self.lieu {
+            Lieu::Accueil => accueil::accueil(ui, contenu, &self.fils),
+            Lieu::Inviter => self.pages.inviter(ui, contenu, None, attentif),
+            Lieu::Attente(rang) => match self.fils[rang].presents.first() {
+                Some(present) => self.pages.arrivee(ui, contenu, rang, present),
+                None => self.pages.inviter(ui, contenu, Some(rang), attentif),
+            },
+            Lieu::Groupes => accueil::groupes(ui, contenu, &self.fils),
+            Lieu::InviterDans { rang, depuis_la_liste } => self.pages.inviter_dans(ui, contenu, &mut self.fils, rang, depuis_la_liste),
+            Lieu::Fil(rang) => self.discuter(ui, rang),
+        };
+        if let Some(suite) = suite.or(choix) {
+            self.suivre(ui.ctx(), suite);
+        }
+    }
+
+    fn discuter(&mut self, ui: &mut Ui, rang: usize) -> Option<Suite> {
+        let suite = cadre::entete(ui, |ui, place| self.entete(ui, place, rang));
+        sans_trait(Panel::bottom("saisie")).show(ui, |ui| self.composer(ui, rang));
+        let attentif = self.attentif(ui);
+        let choix = egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| self.fils[rang].montrer(ui, &self.coffre, rang, attentif)).inner;
+        suite.or(choix)
     }
 
     fn coffre_fort(&mut self, ui: &mut Ui, large: bool) {
@@ -174,6 +210,11 @@ impl Conversation {
         self.annonces.veiller(ctx);
         if let Some(coffre_fort) = &mut self.coffre_fort {
             coffre_fort.veiller(ctx);
+            if self.coffre.contenu.fichiers_a_convertir && coffre_fort.est_a_jour() {
+                self.coffre.contenu.fichiers_a_convertir = false;
+                // En cas d'échec, la prochaine ouverture revérifiera pour rien, sans dommage.
+                let _ = self.coffre.enregistrer();
+            }
         }
         for fil in &mut self.fils {
             if fil.a_enregistrer.is_some_and(|depuis| depuis.elapsed() >= DELAI_ECRITURE) {
@@ -190,21 +231,22 @@ impl Conversation {
 
     fn ecouter(&mut self, ctx: &egui::Context) {
         let plusieurs = self.fils.len() > 1;
+        let (ouvert, page) = (self.ouvert(), self.page);
         for (rang, fil) in self.fils.iter_mut().enumerate() {
-            let (nouvelles, vide) = fil.ecouter(&mut self.coffre);
+            let (nouvelles, vide) = fil.ecouter(&mut self.coffre, rang);
             if vide {
-                if rang == self.actif && matches!(self.panneau, Some(Panneau::Agrandie(_))) {
+                if ouvert == Some(rang) && matches!(self.panneau, Some(Panneau::Agrandie(_))) {
                     self.panneau = None;
                 }
                 liberer_images(ctx);
             }
             for nouvelle in nouvelles {
-                if rang != self.actif || self.page != Page::Messages {
+                if ouvert != Some(rang) || page != Page::Messages {
                     fil.non_lus += 1;
                     fil.pings += usize::from(nouvelle.quoi == Quoi::Ping);
                 }
                 let groupe = &self.coffre.contenu.groupes[rang];
-                let origine = Origine { secret: groupe.secret, nom: plusieurs.then(|| groupe.nom.clone()) };
+                let origine = Origine { secret: groupe.secret, nom: (plusieurs && !groupe.a_deux()).then(|| groupe.nom.clone()) };
                 self.annonces.recevoir(ctx, &self.coffre.contenu, nouvelle, origine);
             }
             if vide {
@@ -223,23 +265,36 @@ impl Conversation {
         self.reglages.reprendre(&self.coffre);
         // Revenir au coffre-fort retrouve son transfert, et sinon la liste à jour.
         self.coffre_fort.take_if(|coffre_fort| !coffre_fort.quitter());
-        if page == Page::Messages {
-            (self.fils[self.actif].non_lus, self.fils[self.actif].pings) = (0, 0);
+        if let (Page::Messages, Some(rang)) = (page, self.ouvert()) {
+            (self.fils[rang].non_lus, self.fils[rang].pings) = (0, 0);
         }
     }
 
-    fn changer_groupe(&mut self, ctx: &egui::Context, rang: usize) {
+    pub fn aller(&mut self, ctx: &egui::Context, lieu: Lieu) {
         self.ouvrir_page(Page::Messages);
-        if rang == self.actif {
+        let lieu = match lieu {
+            Lieu::Fil(rang) if self.coffre.contenu.groupes[rang].en_attente() => Lieu::Attente(rang),
+            lieu => lieu,
+        };
+        if lieu == self.lieu {
             return;
         }
-        self.actif = rang;
-        // Une image prête à partir ou un brûlage à confirmer concernaient l'autre groupe.
+        if let Lieu::Attente(rang) = self.lieu
+            && self.fils.get(rang).is_some_and(|fil| fil.a_enregistrer.is_some())
+        {
+            self.fils[rang].enregistrer(&self.coffre);
+        }
+        self.lieu = lieu;
+        self.pages.ouvrir(lieu, &self.coffre.contenu);
+        // Une image prête à partir ou un brûlage à confirmer concernaient l'autre discussion.
         self.panneau = None;
         (self.choix_ping, self.ping_ferme) = (0, None);
-        (self.fils[rang].non_lus, self.fils[rang].pings) = (0, 0);
-        // L'historique d'annulation d'un groupe ne doit pas resservir dans un autre.
+        if let Lieu::Fil(rang) = lieu {
+            (self.fils[rang].non_lus, self.fils[rang].pings) = (0, 0);
+        }
+        // L'historique d'annulation d'une discussion ne doit pas resservir dans une autre.
         ctx.data_mut(|memoire| memoire.remove::<TextEditState>(champ_message()));
+        ctx.memory_mut(|m| m.stop_text_input());
         ctx.request_repaint();
     }
 
@@ -268,6 +323,7 @@ impl Conversation {
             }),
             attend: if page == Page::Messages { attend } else { (0, 0) },
             droite: if page == Page::Coffre { transfert.map_or_else(String::new, |part| format!("{:.0}%", part * 100.0)) } else { String::new() },
+            ..Default::default()
         });
         let ouverte = PAGES.iter().position(|(page, _)| *page == self.page).unwrap_or(0);
         let gauche = rect.left() + if large { LARGEUR_COTE } else { 4.0 };
@@ -281,100 +337,203 @@ impl Conversation {
         ui.scope_builder(verrou, |ui| en_tete("Lock", Genre::Discret, icone::cadenas(), large).montrer(ui).clicked()).inner
     }
 
-    /// En petit, la colonne de gauche n'a pas la place : ses groupes se suivent sur une ligne.
-    fn bandeau(&mut self, ui: &mut Ui) {
-        let rect = ui.max_rect();
-        let liste: Vec<_> = self.fils.iter().zip(&self.coffre.contenu.groupes).map(|(fil, groupe)| Onglet {
-            nom: groupe.nom.clone(),
-            icone: matches!(fil.lien, Lien::Coupe { .. }).then(icone::alerte),
-            attend: (fil.non_lus, fil.pings),
-            droite: String::new(),
-        }).collect();
-        let bouton = Rect::from_min_max(pos2(rect.right() - 46.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom() - 1.0));
-        let choisi = ui.scope_builder(UiBuilder::new().id_salt("groupes").max_rect(rect.with_max_x(bouton.left())), |ui| cadre::rangee(ui, "groupes", &liste, self.actif)).inner;
-        let ajouter = UiBuilder::new().id_salt("ajouter").max_rect(bouton).layout(egui::Layout::right_to_left(Align::Center));
-        if ui.scope_builder(ajouter, |ui| Bouton::new("New group", Genre::Discret).icone_seule(icone::ajouter()).montrer(ui).clicked()).inner {
-            self.panneau = Some(Panneau::groupes(&self.coffre, self.actif));
-        }
-        if let Some(rang) = choisi {
-            self.changer_groupe(ui.ctx(), rang);
-        }
+    /// Les personnes, dans l'ordre où on les lit : celles qu'on attend, celles qui sont là, puis les absentes.
+    fn personnes(&self) -> Vec<(usize, Personne)> {
+        let contenu = &self.coffre.contenu;
+        let a_deux = contenu.groupes.iter().zip(&self.fils).enumerate().filter(|(_, (groupe, _))| groupe.a_deux());
+        let mut liste: Vec<_> = a_deux.map(|(rang, (groupe, fil))| (rang, Personne::lire(contenu, groupe, fil))).collect();
+        liste.sort_by_key(|(_, personne)| personne.etat as u8);
+        liste
     }
 
-    /// Le groupe ouvert, qui mène à sa fiche, et ce qu'on peut en faire.
-    fn entete(&mut self, ui: &mut Ui, place: Rect, large: bool) {
+    fn choisir(&self, rang: usize) -> Suite {
+        Suite::Aller(Lieu::Fil(rang))
+    }
+
+    /// En petit, la colonne de gauche n'a pas la place : tout se suit sur une ligne, sauf l'accueil et les groupes, qui restent à gauche.
+    fn bandeau(&mut self, ui: &mut Ui) -> Option<Suite> {
+        let rect = ui.max_rect();
+        let groupes = || self.fils.iter().zip(&self.coffre.contenu.groupes).enumerate().filter(|(_, (_, groupe))| !groupe.a_deux());
+        let attend = groupes().fold((0, 0), |(n, p), (_, (fil, _))| (n + fil.non_lus, p + fil.pings));
+        let fixes = [
+            Onglet { nom: "Home".into(), icone: Some(icone::maison()), ..Default::default() },
+            Onglet { nom: "All groups".into(), icone: Some(icone::groupe()), attend, ..Default::default() },
+        ];
+        let fixe = match self.lieu {
+            Lieu::Accueil | Lieu::Inviter => 0,
+            Lieu::Groupes => 1,
+            _ => usize::MAX,
+        };
+        let gauche = UiBuilder::new().id_salt("fixes").max_rect(rect.with_max_y(rect.bottom() - 1.0)).layout(egui::Layout::left_to_right(Align::Center));
+        let gauche = ui.scope_builder(gauche, |ui| cadre::onglets(ui, "fixes", &fixes, fixe, Noms::Aucun));
+        if let Some(rang) = gauche.inner {
+            return Some(Suite::Aller([Lieu::Accueil, Lieu::Groupes][rang]));
+        }
+        let bord = gauche.response.rect.right() + 4.0;
+        ui.painter().vline(bord, rect.y_range(), trait_net(ui.ctx(), TRAIT));
+
+        let personnes = self.personnes();
+        let separe = !personnes.is_empty();
+        let mut rangs = Vec::new();
+        let mut liste = Vec::new();
+        for (rang, personne) in personnes {
+            rangs.push(rang);
+            liste.push(Onglet {
+                signe: Some(personne.signe()),
+                verifie: personne.verifie,
+                vif: personne.etat == Presence::La,
+                attend: personne.attend,
+                droite: String::new(),
+                nom: personne.nom,
+                ..Default::default()
+            });
+        }
+        for (rang, (fil, groupe)) in groupes() {
+            liste.push(Onglet {
+                nom: groupe.nom.clone(),
+                icone: matches!(fil.lien, Lien::Coupe { .. }).then(icone::alerte),
+                attend: (fil.non_lus, fil.pings),
+                vif: fil.non_lus > 0,
+                separe: separe && rangs.len() == liste.len() && !rangs.iter().any(|rang| !self.fils[*rang].a_deux),
+                ..Default::default()
+            });
+            rangs.push(rang);
+        }
+        let ouvert = match self.lieu {
+            Lieu::Fil(rang) | Lieu::Attente(rang) | Lieu::InviterDans { rang, .. } => rangs.iter().position(|place| *place == rang).unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        };
+        let suite = UiBuilder::new().id_salt("fils").max_rect(rect.with_min_x(bord + 1.0));
+        let choisi = ui.scope_builder(suite, |ui| cadre::rangee(ui, "fils", &liste, ouvert)).inner;
+        choisi.map(|place| self.choisir(rangs[place]))
+    }
+
+    /// La discussion ouverte, qui mène à sa fiche, et ce qu'on peut en faire.
+    fn entete(&mut self, ui: &mut Ui, place: Rect, rang: usize) -> Option<Suite> {
+        let contenu = &self.coffre.contenu;
+        let (groupe, fil) = (&contenu.groupes[rang], &self.fils[rang]);
+        let etroit = est_etroit(ui.ctx());
+        let verifie = groupe.correspondant().is_some_and(|cle| contenu.verifie(&cle));
+        let usurpe = fil.a_deux && fil.presents.iter().any(|p| p.usurpe);
+        let (fiche, inviter) = (Suite::Fiche, Suite::Aller(Lieu::InviterDans { rang, depuis_la_liste: false }));
+        let mut suite = None;
         let boutons = UiBuilder::new().id_salt("actions").max_rect(place).layout(egui::Layout::right_to_left(Align::Center));
-        let libre = ui.scope_builder(boutons, |ui| {
+        let droite = ui.scope_builder(boutons, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let nommes = place.width() > LARGEUR_ETROITE;
             if en_tete("Burn", Genre::Danger, icone::bruler(), nommes).en_feu().montrer(ui).clicked() {
-                self.panneau = Some(Panneau::Bruler);
+                suite = Some(Suite::Ouvrir(Panneau::Bruler));
             }
-            if en_tete("Invite", Genre::Discret, icone::inviter(), nommes).montrer(ui).clicked() {
-                self.panneau = Some(Panneau::inviter(&self.coffre, self.actif));
+            if !fil.a_deux && en_tete("Invite", Genre::Discret, icone::inviter(), nommes).montrer(ui).clicked() {
+                suite = Some(inviter);
             }
-            ui.cursor().right() - place.left() - 16.0
-        });
-        let nom = &self.coffre.contenu.groupes[self.actif].nom;
-        let presents = compter(self.fil().presents.len());
-        // À côté de la colonne, qui les compte déjà, ce serait une répétition.
-        let compte = if large { None } else { Some(ui.painter().layout_no_wrap(presents.clone(), mono(12.5), GRIS)) };
-        let place_compte = compte.as_ref().map_or(0.0, |galley| galley.size().x + 12.0);
-        let texte = ecrire_ligne(ui, place.left_center(), Align2::LEFT_CENTER, nom, gras(19.0), BLANC, (libre.inner - place_compte).max(40.0));
-        if let Some(galley) = compte {
-            ui.painter().galley(pos2(texte.right() + 12.0, place.center().y - galley.size().y / 2.0 + 1.0), galley, GRIS);
-        }
-        let lien = ui.interact(texte.expand2(vec2(6.0, 8.0)), ui.scope_id().with("groupe"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, if large { format!("Manage {nom}") } else { format!("Manage {nom}, {presents}") }));
+            if fil.a_deux && groupe.correspondant().is_some() && !verifie && en_tete("Verify", Genre::Discret, icone::bouclier(), nommes).montrer(ui).clicked() {
+                suite = Some(Suite::Fiche);
+            }
+            ui.cursor().right()
+        }).inner;
+        let nom = contenu.titre(groupe);
+        let etat = match (fil.a_deux, fil.presents.is_empty()) {
+            (false, _) => compter(fil.presents.len()),
+            (true, true) => "offline".to_owned(),
+            (true, false) if usurpe => "different address".to_owned(),
+            (true, false) if verifie || etroit => "online".to_owned(),
+            (true, false) => "online, unverified".to_owned(),
+        };
+        let encre = if usurpe { ROUGE } else { GRIS };
+        let galley = ui.painter().layout_no_wrap(etat.clone(), mono(12.5), encre);
+        let largeur = (droite - place.left() - galley.size().x - 28.0).max(40.0);
+        let texte = ecrire_nom(ui, place.left_center(), &nom, gras(19.0), BLANC, largeur, verifie && !usurpe);
+        let sous = Rect::from_min_size(pos2(texte.right() + 12.0, place.center().y - galley.size().y / 2.0 + 1.0), galley.size());
+        ui.painter().galley(sous.min, galley, encre);
+        ui.interact(sous, ui.scope_id().with("etat"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, &etat));
+        let lien = ui.interact(texte.expand2(vec2(6.0, 8.0)), ui.scope_id().with("fiche"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Manage {nom}")));
         souligner_lien(ui, texte, &lien, BLANC);
         if lien.clicked() {
-            self.panneau = Some(Panneau::groupe(&self.coffre, self.actif));
+            suite = Some(if fil.a_deux { fiche } else { Suite::Ouvrir(Panneau::groupe(&self.coffre, rang)) });
         }
+        suite
     }
 
-    fn cote(&mut self, ui: &mut Ui) {
+    fn cote(&mut self, ui: &mut Ui) -> Option<Suite> {
+        const BAS: f32 = 60.0;
+        const VIDE: f32 = 30.0;
         let rect = ui.max_rect();
-        let (mut ouvrir, mut choisi) = (None, None);
-        ui.add_space(10.0);
-        ui.allocate_ui_with_layout(vec2(rect.width() - 8.0, 34.0), egui::Layout::right_to_left(Align::Center), |ui| {
-            if Bouton::new("New group", Genre::Discret).icone_seule(icone::ajouter()).montrer(ui).clicked() {
-                ouvrir = Some(Panneau::groupes(&self.coffre, self.actif));
+        let contenu = &self.coffre.contenu;
+        let mut suite = None;
+        ui.add_space(14.0);
+        if cadre::ligne_menu(ui, icone::maison(), "Home", matches!(self.lieu, Lieu::Accueil | Lieu::Inviter), "") {
+            suite = Some(Suite::Aller(Lieu::Accueil));
+        }
+        let personnes = self.personnes();
+        let groupes: Vec<_> = contenu.groupes.iter().zip(&self.fils).enumerate().filter(|(_, (groupe, _))| !groupe.a_deux()).collect();
+        // Les deux listes se partagent la place à égalité, la plus courte laisse le reste à l'autre.
+        let besoin = |nombre: usize, ligne: f32| if nombre == 0 { VIDE } else { nombre as f32 * ligne };
+        let (pour_elles, pour_eux) = (besoin(personnes.len(), 48.0), besoin(groupes.len(), 38.0));
+        let libre = (rect.height() - 14.0 - 38.0 - 2.0 * 48.0 - 19.0 - 14.0 - BAS).max(76.0);
+        let haut = pour_elles.min((libre / 2.0).max(libre - pour_eux));
+        let bas = pour_eux.min(libre - haut);
+
+        if rubrique(ui, "People", "Invite someone", false).1 {
+            suite = Some(Suite::Aller(Lieu::Inviter));
+        }
+        ScrollArea::vertical().id_salt("personnes").max_height(haut).min_scrolled_height(0.0).auto_shrink([false, false]).show(ui, |ui| {
+            if personnes.is_empty() {
+                rien(ui, "No one yet");
             }
-            ui.painter().text(pos2(rect.left() + BORD, ui.max_rect().center().y), Align2::LEFT_CENTER, "Groups", mono(12.5), GRIS);
-        });
-        ui.add_space(4.0);
-        ScrollArea::vertical().id_salt("liste-groupes").max_height((rect.height() * 0.42).max(72.0)).auto_shrink([false, true]).show(ui, |ui| {
-            for (rang, (fil, groupe)) in self.fils.iter().zip(&self.coffre.contenu.groupes).enumerate() {
-                if ligne_groupe(ui, &groupe.nom, rang == self.actif, fil.non_lus, fil.pings, matches!(fil.lien, Lien::Coupe { .. })) {
-                    choisi = Some(rang);
+            for (rang, personne) in &personnes {
+                let ouverte = matches!(self.lieu, Lieu::Fil(ici) | Lieu::Attente(ici) if ici == *rang);
+                if personne.ligne(ui, ouverte) {
+                    suite = Some(self.choisir(*rang));
                 }
             }
         });
         ui.add_space(14.0);
         ui.painter().hline(rect.left() + BORD..=rect.right() - BORD, ui.cursor().top(), trait_net(ui.ctx(), TRAIT));
-        Frame::NONE.inner_margin(Margin { left: BORD as i8, right: 12, top: 16, bottom: 12 }).show(ui, |ui| {
-            let contenu = &self.coffre.contenu;
-            ui.label(RichText::new(compter(self.fil().presents.len())).font(mono(12.5)).color(GRIS));
-            ui.add_space(12.0);
-            ScrollArea::vertical().id_salt("liste-presents").auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 14.0;
-                ouvrir = lister_membres(ui, contenu, &self.fil().presents).or(ouvrir.take());
-            });
+        ui.add_space(5.0);
+        match rubrique(ui, "Groups", "New group", self.lieu == Lieu::Groupes) {
+            (_, true) => suite = Some(Suite::Ouvrir(Panneau::nouveau(contenu))),
+            (true, _) => suite = Some(Suite::Aller(Lieu::Groupes)),
+            _ => {}
+        }
+        ScrollArea::vertical().id_salt("groupes").max_height(bas).min_scrolled_height(0.0).auto_shrink([false, false]).show(ui, |ui| {
+            if groupes.is_empty() {
+                rien(ui, "None yet");
+            }
+            for (rang, (groupe, fil)) in &groupes {
+                let ouvert = matches!(self.lieu, Lieu::Fil(ici) | Lieu::InviterDans { rang: ici, .. } if ici == *rang);
+                if ligne_groupe(ui, &groupe.nom, ouvert, fil.non_lus, fil.pings, matches!(fil.lien, Lien::Coupe { .. })) {
+                    suite = Some(self.choisir(*rang));
+                }
+            }
         });
-        if ouvrir.is_some() {
-            self.panneau = ouvrir;
+
+        let pied = Rect::from_min_max(pos2(rect.left(), rect.bottom() - BAS), pos2(rect.right() - 1.0, rect.bottom()));
+        ui.painter().rect_filled(pied, 0.0, NOIR);
+        ui.painter().hline(pied.x_range(), pied.top(), trait_net(ui.ctx(), TRAIT));
+        let moi = Personne {
+            nom: "Me".into(),
+            cle: Some(contenu.cle_publique),
+            etat: Presence::La,
+            sous: Adresse::de_cle(&contenu.cle_publique).courte(),
+            verifie: false,
+            usurpe: false,
+            coupe: false,
+            attend: (0, 0),
+        };
+        if ui.scope_builder(UiBuilder::new().id_salt("moi").max_rect(pied.with_min_y(pied.top() + 1.0)), |ui| moi.ligne_de(ui, BAS - 1.0, false)).inner {
+            suite = Some(Suite::Ouvrir(Panneau::membre(contenu.cle_publique, &contenu.pseudo, false)));
         }
-        if let Some(rang) = choisi {
-            self.changer_groupe(ui.ctx(), rang);
-        }
+        suite
     }
 
-    fn etat_lien(&self, ui: &mut Ui) {
-        let (message, couleur) = match &self.fil().lien {
+    fn etat_lien(&self, ui: &mut Ui, rang: usize) {
+        let (message, couleur) = match &self.fils[rang].lien {
             Lien::Connecte => return,
             Lien::Connexion => ("Connecting to the relay.".to_owned(), GRIS),
             Lien::Coupe { raison, reprise } => {
-                let reste = reprise.saturating_sub(self.fil().lien_depuis.elapsed()).as_secs() + 1;
+                let reste = reprise.saturating_sub(self.fils[rang].lien_depuis.elapsed()).as_secs() + 1;
                 ui.ctx().request_repaint_after_secs(1.0);
                 (format!("{raison} Trying again in {reste} s."), ROUGE)
             }
@@ -385,16 +544,16 @@ impl Conversation {
     }
 
     /// Qui écrit. La place est toujours réservée : le fil ne saute pas quand quelqu'un commence.
-    fn frappes(&mut self, ui: &mut Ui, marge: &Marge) {
+    fn frappes(&mut self, ui: &mut Ui, marge: &Marge, rang: usize) {
         const PERIODE: f64 = 1.2;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HAUTEUR_FRAPPE), Sense::hover());
-        let Some(texte) = self.fils[self.actif].frappes(ui.ctx()) else { return };
+        let Some(texte) = self.fils[rang].frappes(ui.ctx()) else { return };
         let anime = ui.style().animation_time > 0.0;
         let temps = ui.input(|i| i.time);
-        for rang in 0..3 {
-            let phase = ((temps / PERIODE - f64::from(rang) * 0.16).fract() * std::f64::consts::TAU).sin().max(0.0) as f32;
+        for point in 0..3 {
+            let phase = ((temps / PERIODE - f64::from(point) * 0.16).fract() * std::f64::consts::TAU).sin().max(0.0) as f32;
             let niveau = if anime { phase } else { 0.5 };
-            let centre = pos2(rect.left() + BORD + marge.signe / 2.0 + (rang as f32 - 1.0) * 7.0, rect.center().y);
+            let centre = pos2(rect.left() + BORD + marge.signe / 2.0 + (point as f32 - 1.0) * 7.0, rect.center().y);
             ui.painter().circle_filled(centre, 2.0, TRAIT.lerp_to_gamma(BLANC, niveau));
         }
         if anime {
@@ -405,15 +564,15 @@ impl Conversation {
     }
 
     /// À qui on répond, avec de quoi y renoncer.
-    fn citer(&mut self, ui: &mut Ui, marge: &Marge, lisible: bool) {
-        let fil = &mut self.fils[self.actif];
+    fn citer(&mut self, ui: &mut Ui, marge: &Marge, rang: usize, lisible: bool) {
+        let fil = &mut self.fils[rang];
         let Some(cite) = fil.reponse.and_then(|reference| fil.trouver(reference, &self.coffre.contenu)).filter(|b| !b.supprime) else {
             fil.reponse = None;
             return;
         };
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, trait_net(ui.ctx(), TRAIT));
-        peindre_icone(ui, icone::repondre(), pos2(rect.left() + BORD + marge.signe / 2.0, rect.center().y), 14.0, GRIS);
+        peindre_icone(ui, icone::repondre(), pos2(rect.left() + BORD + marge.signe / 2.0, rect.center().y), ICONE, GRIS);
         let croix = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(34.0, 34.0));
         let debut = pos2(rect.left() + marge.texte, rect.center().y);
         let nom = ecrire_ligne(ui, debut, Align2::LEFT_CENTER, &format!("Reply to {}", cite.auteur.nom()), gras(12.5), BLANC, rect.width() * 0.45);
@@ -421,23 +580,24 @@ impl Conversation {
         peindre_extrait(ui, cite.resume(), extrait, GRIS, f32::from(u8::from(lisible)), &cite.chiffre);
         let renoncer = ui.scope_builder(UiBuilder::new().max_rect(croix), |ui| Bouton::new("Cancel reply", Genre::Discret).icone_seule(icone::fermer()).montrer(ui).clicked()).inner;
         if renoncer || self.panneau.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.fils[self.actif].reponse = None;
+            self.fils[rang].reponse = None;
         }
     }
 
     /// Ce que la liste des « @ » propose pour le mot en cours, s'il y en a un.
-    fn pings_possibles(&self, ctx: &egui::Context) -> Option<(Range<usize>, Vec<String>)> {
-        let saisie = &self.fil().saisie;
+    fn pings_possibles(&self, ctx: &egui::Context, rang: usize) -> Option<(Range<usize>, Vec<String>)> {
+        let fil = Some(&self.fils[rang]).filter(|fil| !fil.a_deux)?;
+        let saisie = &fil.saisie;
         let curseur = TextEditState::load(ctx, champ_message())?.cursor.char_range()?.primary.index;
         let place = mentions::en_cours(saisie, curseur.into())?;
-        let noms: Vec<&str> = self.fil().presents.iter().map(|p| p.pseudo.as_str()).collect();
+        let noms: Vec<&str> = fil.presents.iter().map(|p| p.pseudo.as_str()).collect();
         let proposes: Vec<String> = mentions::proposer(&saisie[place.start + 1..place.end], &noms).into_iter().map(str::to_owned).collect();
         (self.ping_ferme != Some(place.start) && !proposes.is_empty()).then_some((place, proposes))
     }
 
-    fn poser_ping(&mut self, ctx: &egui::Context, place: Range<usize>, nom: &str) {
+    fn poser_ping(&mut self, ctx: &egui::Context, rang: usize, place: Range<usize>, nom: &str) {
         let ajout = format!("@{nom} ");
-        let saisie = &mut self.fils[self.actif].saisie;
+        let saisie = &mut self.fils[rang].saisie;
         if saisie.chars().count() + ajout.chars().count() > TEXTE_MAX {
             return;
         }
@@ -451,7 +611,7 @@ impl Conversation {
     }
 
     /// La liste au-dessus de la saisie. Renvoie le rang choisi à la souris.
-    fn lister_pings(&self, ui: &Ui, bas: egui::Pos2, noms: &[String]) -> Option<usize> {
+    fn lister_pings(&self, ui: &Ui, presents: &[Present], bas: egui::Pos2, noms: &[String]) -> Option<usize> {
         const LIGNE: f32 = 32.0;
         let largeur = (ui.max_rect().right() - bas.x - BORD).min(300.0);
         // La hauteur se calcule : egui garderait celle de la liste précédente, et couperait les noms en plus.
@@ -470,14 +630,14 @@ impl Conversation {
                         let actif = rang == self.choix_ping;
                         let (fond, encre) = if actif { (BLANC, NOIR) } else if reponse.hovered() { (TRAIT, BLANC) } else { (NOIR, BLANC) };
                         ui.painter().rect_filled(rect, 0.0, fond);
-                        match self.fil().presents.iter().find(|p| p.pseudo == *nom) {
+                        match presents.iter().find(|p| p.pseudo == *nom) {
                             // Le signe se lit sur fond noir, même sur la ligne choisie.
                             Some(present) => {
                                 let signe = Rect::from_min_size(rect.min + vec2(6.0, 5.0), vec2(22.0, 22.0));
                                 ui.painter().rect_filled(signe, 0.0, NOIR);
                                 peindre_empreinte(ui.painter(), signe.min + vec2(1.0, 1.0), 20.0, &present.cle, if present.usurpe { ROUGE } else { BLANC });
                             }
-                            None => peindre_icone(ui, icone::groupe(), pos2(rect.left() + 17.0, rect.center().y), 16.0, encre),
+                            None => peindre_icone(ui, icone::groupe(), pos2(rect.left() + 17.0, rect.center().y), ICONE, encre),
                         }
                         let ecrit = ecrire_ligne(ui, pos2(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, nom, gras(14.0), encre, largeur - 46.0);
                         if nom == TOUS {
@@ -500,12 +660,12 @@ impl Conversation {
     }
 
     /// L'invite : le signe « # » des sessions root sous ceux des membres, et le message aligné sur ceux du fil.
-    fn composer(&mut self, ui: &mut Ui) {
+    fn composer(&mut self, ui: &mut Ui, rang: usize) {
         ui.spacing_mut().item_spacing.y = 0.0;
         let marge = Marge::pour(ui.available_width());
         let attentif = self.attentif(ui);
 
-        let proposes = if self.panneau.is_none() { self.pings_possibles(ui.ctx()) } else { None };
+        let proposes = if self.panneau.is_none() { self.pings_possibles(ui.ctx(), rang) } else { None };
         if let Some((place, noms)) = &proposes {
             let touche = |touche| ui.input_mut(|i| i.consume_key(Modifiers::NONE, touche));
             self.choix_ping = self.choix_ping.min(noms.len() - 1);
@@ -516,23 +676,23 @@ impl Conversation {
                 self.choix_ping = (self.choix_ping + noms.len() - 1) % noms.len();
             }
             if touche(Key::Enter) || touche(Key::Tab) {
-                self.poser_ping(ui.ctx(), place.clone(), &noms[self.choix_ping]);
+                self.poser_ping(ui.ctx(), rang, place.clone(), &noms[self.choix_ping]);
             } else if touche(Key::Escape) {
                 self.ping_ferme = Some(place.start);
             }
         } else {
             self.choix_ping = 0;
-            if !self.fil().saisie.contains('@') {
+            if !self.fils[rang].saisie.contains('@') {
                 self.ping_ferme = None;
             }
         }
         let haut = ui.cursor().top();
-        self.frappes(ui, &marge);
-        self.citer(ui, &marge, attentif);
-        self.etat_lien(ui);
+        self.frappes(ui, &marge, rang);
+        self.citer(ui, &marge, rang, attentif);
+        self.etat_lien(ui, rang);
 
-        let seul = self.fil().presents.is_empty();
-        let pret = !seul && !self.fil().saisie.trim().is_empty() && self.fil().lien == Lien::Connecte;
+        let seul = self.fils[rang].presents.is_empty();
+        let pret = !seul && !self.fils[rang].saisie.trim().is_empty() && self.fils[rang].lien == Lien::Connecte;
         let mut envoyer = false;
         const MARGE: Margin = Margin::symmetric(0, 17);
         const HAUTEUR_MIN: f32 = 52.0;
@@ -541,7 +701,7 @@ impl Conversation {
         let place_bouton = if etroit { 96.0 } else { 162.0 };
         let largeur = ui.available_width() - marge.texte - place_bouton - 8.0;
         // La zone grandit avec le texte, puis défile dans son cadre.
-        let contenu = ui.painter().layout(self.fil().saisie.clone(), mono(14.5), BLANC, largeur).size().y;
+        let contenu = ui.painter().layout(self.fils[rang].saisie.clone(), mono(14.5), BLANC, largeur).size().y;
         let hauteur = (contenu + MARGE.sum().y).clamp(HAUTEUR_MIN, HAUTEUR_MAX);
         let (zone, _) = ui.allocate_exact_size(vec2(ui.available_width(), hauteur), Sense::hover());
         let invite = pos2(zone.left() + BORD + marge.signe / 2.0, zone.top() + HAUTEUR_MIN / 2.0);
@@ -553,10 +713,11 @@ impl Conversation {
             let indication = match (seul, largeur > 330.0) {
                 (true, true) => "No one can read you yet",
                 (true, false) => "No one is here",
+                (false, true) if self.fils[rang].a_deux => "Write a message",
                 (false, true) => "Write a message, @ to ping someone",
                 (false, false) => "Message",
             };
-            let fil = &mut self.fils[self.actif];
+            let fil = &mut self.fils[rang];
             let reponse = ScrollArea::vertical()
                 .id_salt("defilement-saisie")
                 .auto_shrink(false)
@@ -589,9 +750,9 @@ impl Conversation {
             souligner(ui.ctx(), &ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(zone.expand(1.0)), trait_haut, &reponse, TRAIT);
         }
         if let Some((place, noms)) = proposes
-            && let Some(rang) = self.lister_pings(ui, pos2(zone.left() + marge.texte - 12.0, haut), &noms)
+            && let Some(choisi) = self.lister_pings(ui, &self.fils[rang].presents, pos2(zone.left() + marge.texte - 12.0, haut), &noms)
         {
-            self.poser_ping(ui.ctx(), place, &noms[rang]);
+            self.poser_ping(ui.ctx(), rang, place, &noms[choisi]);
         }
         let coin = Rect::from_min_size(pos2(zone.right() - place_bouton - 6.0, zone.bottom() - HAUTEUR_MIN), vec2(place_bouton - 6.0, HAUTEUR_MIN));
         let ui = &mut ui.new_child(UiBuilder::new().max_rect(coin).layout(egui::Layout::right_to_left(Align::Center)));
@@ -600,7 +761,7 @@ impl Conversation {
             self.choisir_image(ui, None);
         }
         if envoyer && pret {
-            self.fils[self.actif].envoyer(&self.coffre.contenu);
+            self.fils[rang].envoyer(&self.coffre.contenu);
             oublier_historique(ui.ctx(), champ_message());
         }
     }
@@ -619,19 +780,23 @@ impl Conversation {
     /// Ce qu'on glisse sur la fenêtre va là où on est : dans la discussion, ou dans le coffre-fort.
     fn recevoir_depot(&mut self, ui: &mut Ui) {
         match (self.page, &mut self.coffre_fort) {
-            (Page::Messages, _) => self.deposer_image(ui),
+            (Page::Messages, _) => {
+                if let Some(rang) = self.ouvert() {
+                    self.deposer_image(ui, rang);
+                }
+            }
             (Page::Coffre, Some(coffre_fort)) => coffre_fort.glisser(ui),
             _ => {}
         }
     }
 
     /// Une image glissée, ou collée.
-    fn deposer_image(&mut self, ui: &mut Ui) {
+    fn deposer_image(&mut self, ui: &mut Ui, rang: usize) {
         let (survol, depot) = ui.input(|i| {
             let collee = i.events.iter().find_map(|e| if let Event::PasteImage(pixels) = e { Some(Source::Pixels(pixels.clone())) } else { None });
             (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.first().map(|f| Source::Fichier(f.path().to_owned())).or(collee))
         });
-        let seul = self.fil().presents.is_empty();
+        let seul = self.fils[rang].presents.is_empty();
         if survol {
             let zone = ui.ctx().content_rect();
             let peintre = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("depot")));
@@ -647,9 +812,14 @@ impl Conversation {
 
     fn ouvrir_panneau(&mut self, ui: &mut Ui) {
         let Some(mut panneau) = self.panneau.take() else { return };
-        let situation = Situation { presents: &self.fils[self.actif].presents, lisible: self.attentif(ui) };
+        let lisible = self.attentif(ui);
+        let situation = Situation {
+            autre: self.ouvert().filter(|rang| self.fils[*rang].a_deux).map(|rang| self.coffre.contenu.titre(&self.coffre.contenu.groupes[rang])),
+            presents: self.ouvert().map_or(&[], |rang| &self.fils[rang].presents),
+            lisible,
+        };
         let suite = panneau.montrer(ui, &mut self.coffre, situation);
-        if matches!(suite, Suite::Rester | Suite::Confiance(_)) {
+        if matches!(suite, Suite::Rester | Suite::Confiance(_) | Suite::Renomme(_)) {
             self.panneau = Some(panneau);
         }
         self.suivre(ui.ctx(), suite);
@@ -668,28 +838,78 @@ impl Conversation {
                     fil.rejuger(&self.coffre.contenu, cle);
                 }
             }
-            Suite::Image(photo) => self.fils[self.actif].envoyer_image(photo),
+            Suite::Image(photo) => {
+                if let Some(rang) = self.ouvert() {
+                    self.fils[rang].envoyer_image(photo);
+                }
+            }
             Suite::Ouvrir(suivant) => self.panneau = Some(suivant),
-            Suite::ChangerGroupe(rang) => self.changer_groupe(ctx, rang),
+            Suite::Fiche => {
+                if let Some(rang) = self.ouvert() {
+                    self.panneau = Some(Panneau::personne(&self.coffre.contenu, rang, self.fils[rang].presents.first()));
+                }
+            }
+            Suite::Aller(lieu) => self.aller(ctx, lieu),
             Suite::GroupeAjoute => {
-                let contenu = &self.coffre.contenu;
-                self.fils.extend(contenu.groupes[self.fils.len()..].iter().map(|groupe| Fil::new(connecter(ctx, contenu, groupe))));
-                self.changer_groupe(ctx, self.fils.len() - 1);
+                self.relier(ctx);
+                self.aller(ctx, Lieu::Fil(self.fils.len() - 1));
             }
             Suite::GroupeQuitte(rang) => {
                 // Sa connexion se ferme avec lui.
-                self.fils.remove(rang);
-                let suivant = rang.saturating_sub(1);
-                self.actif = usize::MAX;
-                self.changer_groupe(ctx, suivant);
+                let parti = self.fils.remove(rang);
+                let decaler = |ici: usize| ici - usize::from(ici > rang);
+                let suivant = match self.lieu {
+                    Lieu::Fil(ici) if ici != rang => Lieu::Fil(decaler(ici)),
+                    _ if parti.a_deux => Lieu::Accueil,
+                    _ => Lieu::Groupes,
+                };
+                // Le rang d'avant ne désigne plus la même discussion.
+                self.lieu = Lieu::Inviter;
+                self.aller(ctx, suivant);
                 liberer_images(ctx);
             }
+            Suite::Renomme(rang) => {
+                let contenu = &self.coffre.contenu;
+                self.fils[rang].renommer(&contenu.titre(&contenu.groupes[rang]));
+            }
+            Suite::Donner { groupe, texte } => {
+                let resultat = panneaux::ajouter(&mut self.coffre, groupe).map(|_| {
+                    self.relier(ctx);
+                    self.aller(ctx, Lieu::Attente(self.fils.len() - 1));
+                });
+                self.pages.donner(&texte, resultat);
+            }
+            Suite::NommerAttente(nom) => {
+                if let Lieu::Attente(rang) = self.lieu {
+                    self.coffre.contenu.groupes[rang].nom = nom;
+                    self.fils[rang].a_enregistrer.get_or_insert_with(Instant::now);
+                }
+            }
+            Suite::Annuler(rang) => match panneaux::retirer(&mut self.coffre, rang) {
+                Ok(suite) => self.suivre(ctx, suite),
+                Err(erreur) => self.pages.erreur = Some(erreur),
+            },
+            Suite::Rejoindre { invitation, sur } => {
+                let resultat = if sur { panneaux::rejoindre(&mut self.coffre, &invitation, true).map_err(Some) } else { Err(None) };
+                match resultat {
+                    Ok(suite) => self.suivre(ctx, suite),
+                    Err(erreur) => self.panneau = Some(Panneau::recue(&invitation, erreur)),
+                }
+            }
             Suite::Bruler => {
-                self.fils[self.actif].bruler();
+                if let Some(rang) = self.ouvert() {
+                    self.fils[rang].bruler();
+                }
                 oublier_historique(ctx, champ_message());
                 liberer_images(ctx);
             }
         }
+    }
+
+    /// Connecte ce qui vient d'entrer dans le coffre.
+    fn relier(&mut self, ctx: &egui::Context) {
+        let contenu = &self.coffre.contenu;
+        self.fils.extend(contenu.groupes[self.fils.len()..].iter().map(|groupe| Fil::new(connecter(ctx, contenu, groupe), groupe.a_deux())));
     }
 }
 
@@ -702,17 +922,118 @@ impl Drop for Conversation {
     }
 }
 
-fn compter(autres: usize) -> String {
-    match autres {
-        0 => "No one else here".to_owned(),
-        n => format!("{} people here", n + 1),
+#[derive(Clone, Copy, PartialEq)]
+enum Presence {
+    Attendue,
+    La,
+    Absente,
+}
+
+/// Quelqu'un avec qui on a une discussion à deux, comme la colonne le montre.
+struct Personne {
+    nom: String,
+    cle: Option<[u8; 32]>,
+    etat: Presence,
+    sous: String,
+    verifie: bool,
+    usurpe: bool,
+    coupe: bool,
+    attend: (usize, usize),
+}
+
+const ABSENT: Color32 = Color32::from_rgb(0x5A, 0x5A, 0x58);
+
+impl Personne {
+    fn lire(contenu: &Contenu, groupe: &Groupe, fil: &Fil) -> Self {
+        let cle = groupe.correspondant();
+        let (etat, sous) = match (fil.presents.is_empty(), groupe.en_attente()) {
+            (false, _) => (Presence::La, "online"),
+            (true, true) => (Presence::Attendue, "waiting to join"),
+            (true, false) => (Presence::Absente, "offline"),
+        };
+        let usurpe = fil.presents.iter().any(|p| p.usurpe);
+        Self {
+            nom: contenu.titre(groupe),
+            cle,
+            etat,
+            sous: if usurpe { "different address" } else { sous }.to_owned(),
+            verifie: !usurpe && cle.is_some_and(|cle| contenu.verifie(&cle)),
+            usurpe,
+            coupe: matches!(fil.lien, Lien::Coupe { .. }),
+            attend: (fil.non_lus, fil.pings),
+        }
+    }
+
+    fn signe(&self) -> Signe {
+        let couleur = match self.etat {
+            _ if self.usurpe => ROUGE,
+            Presence::La => BLANC,
+            _ => ABSENT,
+        };
+        self.cle.map_or(Signe::Libre, |cle| Signe::De(cle, couleur))
+    }
+
+    fn ligne(&self, ui: &mut Ui, ouverte: bool) -> bool {
+        self.ligne_de(ui, 48.0, ouverte)
+    }
+
+    fn ligne_de(&self, ui: &mut Ui, hauteur: f32, ouverte: bool) -> bool {
+        const SIGNE: f32 = 30.0;
+        let (rect, reponse) = ui.allocate_exact_size(vec2(ui.available_width(), hauteur), Sense::click());
+        let survol = ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus());
+        cadre::fond_de_ligne(ui, rect, reponse.id, ouverte, survol);
+        let attend = self.attend.0 > 0;
+        let compte = peindre_compte(ui, pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, self.attend.0, self.attend.1);
+        let mut droite = compte.map_or(rect.right() - 12.0, |place| place.left() - 8.0);
+        if self.coupe {
+            peindre_icone(ui, icone::alerte(), pos2(droite - ICONE / 2.0, rect.center().y), ICONE, ROUGE);
+            droite -= ICONE + 6.0;
+        }
+        self.signe().peindre(ui, pos2(rect.left() + BORD, rect.center().y - SIGNE / 2.0), SIGNE);
+        let encre = match self.etat {
+            _ if self.usurpe => ROUGE,
+            Presence::La => BLANC,
+            _ if ouverte || attend => BLANC,
+            _ => GRIS.lerp_to_gamma(BLANC, survol),
+        };
+        let gauche = rect.left() + BORD + SIGNE + 12.0;
+        let police = if ouverte || attend { gras(14.5) } else { mono(14.5) };
+        ecrire_nom(ui, pos2(gauche, rect.center().y - 8.5), &self.nom, police, encre, droite - gauche, self.verifie);
+        ecrire_ligne(ui, pos2(gauche, rect.center().y + 8.5), Align2::LEFT_CENTER, &self.sous, mono(12.0), if self.usurpe { ROUGE } else { GRIS }, droite - gauche);
+        let coupe = if self.coupe { ", not connected" } else { "" };
+        reponse.widget_info(|| WidgetInfo::selected(Role::Button, true, ouverte, format!("{}, {}{}{coupe}", self.nom, self.sous, dire_attente(self.attend))));
+        reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
     }
 }
 
-/// Un bouton des barres : son icône, et son libellé quand il y a la place.
-fn en_tete<'a>(libelle: &'a str, genre: Genre, icone: egui::ImageSource<'static>, nomme: bool) -> Bouton<'a> {
-    let bouton = Bouton::new(libelle, genre);
-    if nomme { bouton.avec(icone) } else { bouton.icone_seule(icone) }
+/// Le titre d'une liste de la colonne, et de quoi l'allonger. « Groups » mène aussi à sa page. Renvoie ce sur quoi on clique.
+fn rubrique(ui: &mut Ui, nom: &str, ajouter: &str, ouverte: bool) -> (bool, bool) {
+    const HAUTEUR: f32 = 34.0;
+    ui.add_space(10.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HAUTEUR), Sense::hover());
+    let mut ouvrir = false;
+    let mut encre = GRIS;
+    if nom == "Groups" {
+        let reponse = ui.interact(rect, ui.scope_id().with("tous-les-groupes"), Sense::click());
+        let survol = adoucir(ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus()));
+        cadre::fond_de_ligne(ui, rect, reponse.id, ouverte, 0.0);
+        encre = if ouverte { BLANC } else { GRIS.lerp_to_gamma(BLANC, survol) };
+        let largeur = ui.painter().layout_no_wrap(nom.to_owned(), mono(12.5), encre).size().x;
+        peindre_icone(ui, icone::avancer(), pos2(rect.left() + BORD + largeur + 5.0 + PETITE_ICONE / 2.0 + 3.0 * survol, rect.center().y), PETITE_ICONE, encre);
+        reponse.widget_info(|| WidgetInfo::selected(Role::Button, true, ouverte, "All groups"));
+        ouvrir = reponse.on_hover_cursor(CursorIcon::PointingHand).clicked();
+    }
+    ui.painter().text(pos2(rect.left() + BORD, rect.center().y), Align2::LEFT_CENTER, nom, if ouverte { gras(12.5) } else { mono(12.5) }, encre);
+    let bouton = UiBuilder::new().id_salt(nom).max_rect(rect.with_max_x(rect.right() - 8.0)).layout(egui::Layout::right_to_left(Align::Center));
+    let fond = if ouverte { ETEINT } else { NOIR };
+    let plus = ui.scope_builder(bouton, |ui| Bouton::new(ajouter, Genre::Discret).icone_seule(icone::ajouter()).sur(fond).montrer(ui).clicked()).inner;
+    ui.add_space(4.0);
+    (ouvrir && !plus, plus)
+}
+
+fn rien(ui: &mut Ui, texte: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    ui.painter().text(pos2(rect.left() + BORD, rect.top() + 13.0), Align2::LEFT_CENTER, texte, mono(12.5), Color32::from_gray(0x6F));
 }
 
 /// Un groupe dans une liste : son nom, et ce qui y attend. Renvoie vrai quand on le choisit.
@@ -724,17 +1045,12 @@ fn ligne_groupe(ui: &mut Ui, nom: &str, ouvert: bool, non_lus: usize, pings: usi
     let compte = peindre_compte(ui, pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, non_lus, pings);
     let mut droite = compte.map_or(rect.right() - 12.0, |place| place.left() - 8.0);
     if coupe {
-        peindre_icone(ui, icone::alerte(), pos2(droite - 8.0, rect.center().y), 15.0, ROUGE);
-        droite -= 24.0;
+        peindre_icone(ui, icone::alerte(), pos2(droite - ICONE / 2.0, rect.center().y), ICONE, ROUGE);
+        droite -= ICONE + 6.0;
     }
     let (police, encre) = if ouvert || attend { (gras(14.0), BLANC) } else { (mono(14.0), GRIS.lerp_to_gamma(BLANC, survol)) };
     ecrire_ligne(ui, pos2(rect.left() + BORD, rect.center().y), Align2::LEFT_CENTER, nom, police, encre, droite - rect.left() - BORD);
-    let etat = [
-        attend.then(|| format!(", {non_lus} unread")),
-        (pings > 0).then(|| format!(", {pings} ping{}", if pings > 1 { "s" } else { "" })),
-        coupe.then(|| ", offline".to_owned()),
-    ];
-    let libelle = format!("Group {nom}{}", etat.into_iter().flatten().collect::<String>());
+    let libelle = format!("Group {nom}{}{}", dire_attente((non_lus, pings)), if coupe { ", offline" } else { "" });
     reponse.widget_info(|| WidgetInfo::selected(Role::Button, true, ouvert, &libelle));
     reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
@@ -766,7 +1082,7 @@ pub enum Confiance {
 /// Un membre : son signe en points, son pseudo, puis son adresse une fois qu'elle est prouvée. Un clic ouvre sa fiche.
 pub fn membre(ui: &mut Ui, pseudo: &str, cle: &[u8; 32], confiance: Confiance) -> bool {
     const SIGNE: f32 = 30.0;
-    const BADGE: f32 = 16.0;
+    const BADGE: f32 = PETITE_ICONE;
     let (rect, reponse) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let adresse = Adresse::de_cle(cle);
     let (couleur, etat) = match confiance {

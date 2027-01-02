@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use eframe::egui::emath::GuiRounding;
 use eframe::egui::{
     self, Align2, CursorIcon, Frame, Margin, Painter, Rect, Role, ScrollArea, Sense, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
@@ -9,12 +10,13 @@ use zeroize::Zeroize;
 
 use super::annonce::fenetre_possible;
 use super::cadre::{self, Onglet, arrivee, depuis, ligne_menu};
-use super::entree::CODE_FACILE;
+use super::entree::{CODE_FACILE, champ_vide};
 use super::matrice::{brasser, peindre_octet};
 use super::panneaux::{Suite, bouton_copier_adresse, carte_adresse};
 use super::theme::*;
 use crate::coffre::{CODE_MIN, Coffre, code_trop_facile};
 use crate::pseudo::{PSEUDO_MAX, choisir_pseudo, nettoyer_pseudo};
+use crate::salon::{RELAIS_MAX, RELAIS_PAR_DEFAUT, verifier_relais};
 use crate::son::{self, FORMES, NIVEAUX, SONS};
 
 const LARGEUR: f32 = 760.0;
@@ -63,6 +65,7 @@ impl Section {
 pub struct Reglages {
     section: Section,
     pseudo: String,
+    relais: String,
     ancien: String,
     nouveau: String,
     confirmation: String,
@@ -92,7 +95,11 @@ impl Reglages {
         let section = self.section;
         *self = Self::default();
         self.section = section;
+        for champ in [&mut self.ancien, &mut self.nouveau, &mut self.confirmation] {
+            *champ = champ_vide();
+        }
         self.pseudo.clone_from(&coffre.contenu.pseudo);
+        self.relais.clone_from(&coffre.contenu.relais);
     }
 
     fn ouvrir(&mut self, rang: usize) {
@@ -110,7 +117,7 @@ impl Reglages {
     }
 
     pub fn rangee(&mut self, ui: &mut Ui) {
-        let liste = SECTIONS.map(|(section, nom)| Onglet { nom: nom.into(), icone: Some(section.icone()), attend: (0, 0), droite: String::new() });
+        let liste = SECTIONS.map(|(section, nom)| Onglet { nom: nom.into(), icone: Some(section.icone()), ..Default::default() });
         let ouverte = SECTIONS.iter().position(|(section, _)| *section == self.section).unwrap_or(0);
         if let Some(rang) = cadre::rangee(ui, "sections", &liste, ouverte) {
             self.ouvrir(rang);
@@ -134,10 +141,10 @@ impl Reglages {
                     Section::ViePrivee => self.vie_privee(ui, coffre),
                     Section::Notifications => self.notifications(ui, coffre),
                     Section::Code => self.code(ui, coffre),
-                    Section::APropos => a_propos(ui, coffre),
+                    Section::APropos => self.a_propos(ui, coffre),
                 };
-                // Sur le profil, la note parle du nom : elle est déjà à côté de lui.
-                if self.section != Section::Profil {
+                // Ailleurs que là, la note est déjà à côté de ce dont elle parle.
+                if !matches!(self.section, Section::Profil | Section::APropos) {
                     self.dire(ui);
                 }
                 suite
@@ -156,15 +163,9 @@ impl Reglages {
     }
 
     fn profil(&mut self, ui: &mut Ui, coffre: &mut Coffre) -> Suite {
-        const BOUTON: Vec2 = vec2(104.0, 40.0);
         let change = nettoyer_pseudo(&self.pseudo).filter(|p| *p != coffre.contenu.pseudo);
-        let (rang, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-        let place = Rect::from_min_max(rang.min, pos2(rang.right() - BOUTON.x - 14.0, rang.bottom()));
-        let champ = ui.scope_builder(UiBuilder::new().max_rect(place), |ui| Champ { libelle: "Name", max: PSEUDO_MAX, ..Default::default() }.montrer(ui, &mut self.pseudo)).inner;
-        let place = Rect::from_min_max(rang.max - BOUTON, rang.max);
-        let demande = ui.scope_builder(UiBuilder::new().max_rect(place), |ui| Bouton::new("Save", Genre::Discret).avec(icone::valider()).encadre().large().actif(change.is_some()).montrer(ui).clicked()).inner;
-        let demande = demande || entree_pressee(ui, &champ);
-        if champ.changed() {
+        let (ecrit, demande) = a_enregistrer(ui, Champ { libelle: "Name", max: PSEUDO_MAX, ..Default::default() }, &mut self.pseudo, change.is_some());
+        if ecrit {
             self.note = None;
         }
         let mut suite = Suite::Rester;
@@ -266,7 +267,7 @@ impl Reglages {
             let actif = rang == choisi;
             let bord = if actif { BLANC } else { TRAIT.lerp_to_gamma(GRIS, survol) };
             ui.painter().rect(rect, 0.0, if actif { ETEINT } else { NOIR }, trait_net(ui.ctx(), bord), StrokeKind::Inside);
-            peindre_icone(ui, icone::lire(), pos2(rect.left() + 27.0, rect.center().y), 18.0, if actif { BLANC } else { GRIS.lerp_to_gamma(BLANC, survol) });
+            peindre_icone(ui, icone::lire(), pos2(rect.left() + 27.0, rect.center().y), ICONE, if actif { BLANC } else { GRIS.lerp_to_gamma(BLANC, survol) });
             ecrire_ligne(ui, pos2(rect.left() + 54.0, rect.center().y), Align2::LEFT_CENTER, son.nom, gras(14.0), BLANC, largeur - 168.0);
             let joue = match self.essai {
                 Some((essaye, debut)) if essaye == rang => (temps - debut) as f32 / son.duree(),
@@ -325,26 +326,71 @@ impl Reglages {
         for champ in [&mut self.ancien, &mut self.nouveau, &mut self.confirmation] {
             champ.zeroize();
         }
-        Ok("Passcode changed.")
+        Ok("Passcode changed. Any copy of this drive made before still opens with the old one.")
+    }
+
+    fn a_propos(&mut self, ui: &mut Ui, coffre: &mut Coffre) -> Suite {
+        fiche_technique(ui, coffre);
+        ui.add_space(18.0);
+        titre(ui, "Relay for new chats", 15.0);
+        paragraphe(ui, "The server your next invites and groups go through. It sees your IP address, never your messages. Chats you already have keep their own.", GRIS);
+        ui.add_space(4.0);
+        let change = self.relais.trim() != coffre.contenu.relais;
+        let champ = Champ { libelle: "Relay server", indication: RELAIS_PAR_DEFAUT, max: RELAIS_MAX, ..Default::default() };
+        let (ecrit, demande) = a_enregistrer(ui, champ, &mut self.relais, change);
+        if ecrit {
+            self.note = None;
+        }
+        if change && demande {
+            self.note = Some(self.changer_relais(coffre));
+        }
+        self.dire(ui);
+        Suite::Rester
+    }
+
+    /// Un champ vide remet le relais d'origine.
+    fn changer_relais(&mut self, coffre: &mut Coffre) -> Result<&'static str, String> {
+        let choisi = if self.relais.trim().is_empty() { RELAIS_PAR_DEFAUT } else { &self.relais };
+        let ancien = std::mem::replace(&mut coffre.contenu.relais, verifier_relais(choisi)?);
+        if let Err(erreur) = coffre.enregistrer() {
+            coffre.contenu.relais = ancien;
+            return Err(erreur.to_string());
+        }
+        self.relais.clone_from(&coffre.contenu.relais);
+        Ok("Relay changed for your next chats.")
     }
 }
 
-fn a_propos(ui: &mut Ui, coffre: &Coffre) -> Suite {
+/// Un champ et son bouton « Save ». Renvoie s'il vient de changer, et si on demande à l'enregistrer.
+fn a_enregistrer(ui: &mut Ui, champ: Champ<'_>, valeur: &mut String, actif: bool) -> (bool, bool) {
+    const BOUTON: Vec2 = vec2(104.0, 40.0);
+    let (rang, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    let place = Rect::from_min_max(rang.min, pos2(rang.right() - BOUTON.x - 14.0, rang.bottom()));
+    let champ = ui.scope_builder(UiBuilder::new().max_rect(place), |ui| champ.montrer(ui, valeur)).inner;
+    let place = Rect::from_min_max(rang.max - BOUTON, rang.max);
+    let clic = ui.scope_builder(UiBuilder::new().max_rect(place), |ui| Bouton::new("Save", Genre::Discret).avec(icone::valider()).encadre().large().actif(actif).montrer(ui).clicked()).inner;
+    (champ.changed(), clic || entree_pressee(ui, &champ))
+}
+
+fn fiche_technique(ui: &mut Ui, coffre: &Coffre) {
     let mut relais: Vec<&str> = coffre.contenu.groupes.iter().map(|g| g.relais.trim_start_matches("wss://").trim_start_matches("ws://")).collect();
     relais.sort_unstable();
     relais.dedup();
     let depot = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://");
-    ui.spacing_mut().item_spacing.y = 0.0;
+    let espace = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
     let haut = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), haut, trait_net(ui.ctx(), TRAIT));
     for (nom, valeur) in [
         ("Version", env!("CARGO_PKG_VERSION")),
-        ("Relay server", relais.join(", ").as_str()),
+        ("Relay in use", relais.join(", ").as_str()),
         ("License", env!("CARGO_PKG_LICENSE")),
         ("Source code", depot),
         ("Sounds", "Aarni Koskela, Stefan Mertens, Vidsyn, Kenney (CC0)"),
     ] {
         const LIBELLE: f32 = 124.0;
+        if valeur.is_empty() {
+            continue;
+        }
         let mut travail = egui::text::LayoutJob::simple(valeur.to_owned(), mono(14.0), BLANC, ui.available_width() - LIBELLE);
         travail.halign = egui::Align::RIGHT;
         let galley = ui.painter().layout_job(travail);
@@ -354,7 +400,7 @@ fn a_propos(ui: &mut Ui, coffre: &Coffre) -> Suite {
         ui.painter().galley(pos2(rect.right(), rect.center().y - galley.size().y / 2.0), galley, BLANC);
         reponse.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{nom}: {valeur}")));
     }
-    Suite::Rester
+    ui.spacing_mut().item_spacing.y = espace;
 }
 
 /// Un réglage : son dessin, ce qu'il fait, et son interrupteur. Toute la carte se clique.
@@ -448,10 +494,20 @@ fn dessiner_capture(ui: &Ui, rect: Rect, temps: f32, actif: bool) {
     let eclair = (1.0 - (phase - 1.0) * 5.0).clamp(0.0, 1.0);
     let (centre, demi) = (grille.place(74.0, 42.0), 14.0 * grille.echelle());
     peindre_icone(ui, icone::appareil(), centre, demi * 2.0, BLANC);
-    let barre = [centre - Vec2::splat(demi), centre + Vec2::splat(demi)];
-    peintre.line_segment(barre, egui::Stroke::new(5.0, NOIR));
-    peintre.line_segment(barre, egui::Stroke::new(1.8, BLANC));
+    barrer(ui, centre, cote_icone(ui.ctx(), demi * 2.0));
     peintre.rect_filled(fenetre, 0.0, BLANC.gamma_multiply(eclair));
+}
+
+/// Une barre en escalier, sur la même grille que l'icône qu'elle raye.
+fn barrer(ui: &Ui, centre: egui::Pos2, cote: f32) {
+    let case = cote / 24.0;
+    let coin = (centre - Vec2::splat(cote / 2.0)).round_to_pixels(ui.pixels_per_point());
+    for (epaisseur, couleur) in [(6.0, NOIR), (2.0, BLANC)] {
+        for marche in 2..22 {
+            let place = coin + vec2((marche as f32 - epaisseur / 2.0 + 0.5).floor(), marche as f32) * case;
+            ui.painter().rect_filled(Rect::from_min_size(place, vec2(epaisseur, 1.0) * case), 0.0, couleur);
+        }
+    }
 }
 
 fn dessiner_brouillage(ui: &Ui, rect: Rect, temps: f32, actif: bool) {
