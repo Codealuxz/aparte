@@ -8,7 +8,9 @@ use eframe::egui::{self, Align, ColorImage, Frame, Margin, Rect, ScrollArea, Ui,
 use zeroize::{Zeroize, Zeroizing};
 
 use super::annonce::{Apercu, Expediteur, Nouvelle, Quoi};
-use super::billet::{Auteur, BORD, Billet, Citation, Clic, Contexte};
+use super::billet::{Auteur, BORD, Billet, Citation, Clic, Contexte, Marge};
+use super::conversation::HAUTEUR_FRAPPE;
+use super::feu::{Brasier, Trace};
 use super::images::Vue;
 use super::matrice::peindre_attente;
 use super::panneaux::Panneau;
@@ -68,6 +70,9 @@ pub struct Fil {
     foule_signalee: bool,
     /// Le message cité qu'on vient de chercher : depuis quand, et s'il faut encore y défiler.
     retrouve: Option<(Reference, Instant, bool)>,
+    /// Où sont les lignes à l'écran : de quoi y mettre le feu une fois les messages effacés.
+    traces: Vec<Trace>,
+    brasier: Option<Brasier>,
 }
 
 impl Fil {
@@ -89,6 +94,8 @@ impl Fil {
             a_bruler: Vec::new(),
             foule_signalee: false,
             retrouve: None,
+            traces: Vec::new(),
+            brasier: None,
         }
     }
 
@@ -298,6 +305,9 @@ impl Fil {
         self.billets.retain(|b| b.est_alerte() || en_attente && b.numero == NUMERO_BRULAGE && b.auteur == Auteur::Systeme { alerte: false });
         self.lecteurs = self.presents.iter().map(|p| (p.cle, p.pseudo.clone())).collect();
         (self.reponse, self.retrouve, self.non_lus, self.pings) = (None, None, 0, 0);
+        if !self.traces.is_empty() {
+            self.brasier = Some(Brasier::new(std::mem::take(&mut self.traces)));
+        }
     }
 
     pub fn bruler(&mut self) {
@@ -456,6 +466,7 @@ impl Fil {
     }
 
     pub fn montrer(&mut self, ui: &mut Ui, coffre: &Coffre, rang: usize, attentif: bool) -> Option<Panneau> {
+        self.bruler_a_l_ecran(ui);
         let contenu = &coffre.contenu;
         let duree = if ui.style().animation_time > 0.0 { 0.35 } else { 0.0 };
         let lisible = ui.ctx().animate_bool_with_time(egui::Id::unique("lisible"), attentif, duree);
@@ -470,7 +481,7 @@ impl Fil {
         } else {
             self.retrouve = None;
         }
-        let mut clic = None;
+        let (mut clic, mut traces) = (None, Vec::new());
         // Chaque groupe garde sa place dans son fil.
         ScrollArea::vertical().id_salt(("fil", contenu.groupes[rang].secret[0], rang)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             Frame::NONE.inner_margin(Margin { left: 0, right: BORD as i8, top: 14, bottom: 14 }).show(ui, |ui| {
@@ -500,19 +511,34 @@ impl Fil {
                     if !matches!(fait, Clic::Aucun) {
                         clic = Some((place, fait));
                     }
+                    let bas = ui.cursor().top();
+                    if ui.clip_rect().y_range().intersects(egui::Rangef::new(haut, bas)) {
+                        tracer(ui, billet, haut..bas, &mut traces);
+                    }
                     if vise && vers_lui {
-                        let bas = ui.cursor().top();
                         ui.scroll_to_rect(Rect::from_x_y_ranges(ui.max_rect().x_range(), haut..=bas), Some(Align::Center));
                     }
                     place += serie;
                 }
             });
         });
+        self.traces = traces;
         if let Some((_, _, defiler)) = &mut self.retrouve {
             *defiler = false;
         }
         let (place, fait) = clic?;
         self.obeir(ui, contenu, place, fait)
+    }
+
+    /// La conversation brûlée part en fumée sous ce qui reste, qui n'apparaît qu'une fois le feu passé.
+    fn bruler_a_l_ecran(&mut self, ui: &mut Ui) {
+        let Some(mut brasier) = self.brasier.take().filter(|_| ui.style().animation_time > 0.0) else { return };
+        // Les flammes partent du trait de la saisie.
+        let zone = ui.max_rect().with_max_y(ui.max_rect().bottom() + HAUTEUR_FRAPPE);
+        if let Some(visible) = brasier.peindre(ui, zone) {
+            ui.multiply_opacity(visible);
+            self.brasier = Some(brasier);
+        }
     }
 
     fn obeir(&mut self, ui: &Ui, contenu: &Contenu, place: usize, clic: Clic) -> Option<Panneau> {
@@ -564,6 +590,24 @@ impl Drop for Fil {
     }
 }
 
+/// Retient la place et la longueur des lignes d'un message, jamais ses mots.
+fn tracer(ui: &Ui, billet: &Billet, hauteurs: std::ops::Range<f32>, traces: &mut Vec<Trace>) {
+    const LIGNE: f32 = 22.0;
+    const CHASSE: f32 = 8.7;
+    let gauche = ui.max_rect().left() + Marge::pour(ui.max_rect().width() + BORD).texte;
+    let pleine = (ui.max_rect().right() - gauche).clamp(CHASSE, 560.0);
+    let lignes = ((hauteurs.end - hauteurs.start) / LIGNE) as usize;
+    let lettres = billet.texte.chars().count() as f32 * CHASSE;
+    for rang in 0..lignes.min(64) {
+        let largeur = match rang {
+            0 => lettres % pleine,
+            _ if rang + 1 == lignes => billet.auteur.nom().chars().count() as f32 * CHASSE,
+            _ => pleine * 0.94,
+        };
+        traces.push(Trace { place: pos2(gauche, hauteurs.end - LIGNE * (rang as f32 + 0.5)), largeur });
+    }
+}
+
 /// Un numéro est choisi par celui qui écrit : seul, il pourrait désigner le message d'un autre.
 fn designe(billet: &Billet, reference: Reference, contenu: &Contenu) -> bool {
     billet.numero == reference.id
@@ -591,7 +635,7 @@ fn accueil(ui: &mut Ui, coffre: &Coffre, rang: usize) -> Option<Panneau> {
         titre(ui, "No one else is here", 18.0);
         paragraphe(ui, "Messages go through live and aren't stored anywhere, so you both need to be online at the same time.", GRIS);
         ui.add_space(6.0);
-        Bouton::new("Invite someone", Genre::Principal).montrer(ui).clicked().then(|| Panneau::inviter(coffre, rang))
+        Bouton::new("Invite someone", Genre::Principal).avec(icone::inviter()).montrer(ui).clicked().then(|| Panneau::inviter(coffre, rang))
     })
     .inner
 }

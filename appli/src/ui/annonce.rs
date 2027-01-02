@@ -112,7 +112,7 @@ fn devant(ctx: &egui::Context) -> bool {
 impl Annonces {
     pub fn recevoir(&mut self, ctx: &egui::Context, reglages: &Contenu, nouvelle: Nouvelle, origine: Origine) {
         if reglages.son && self.peut_sonner(Instant::now()) {
-            son::jouer();
+            son::jouer(&reglages.sonnerie);
         }
         if devant(ctx) {
             return;

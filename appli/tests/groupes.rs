@@ -209,13 +209,22 @@ fn dix_groupes_au_plus_et_en_petit() {
     lignes[0].0.send(message(1, "Le portail côté canal est ouvert jusqu'à 21 h.")).unwrap();
     avancer(&mut banc, Duration::from_millis(900));
     apercu(&mut banc, "66-petit-groupes");
-    banc.get_by_label("Groups, Groupe 0").click();
-    avancer(&mut banc, Duration::from_millis(300));
-    apercu(&mut banc, "67-petit-liste");
-    banc.get_by_label("Group Groupe 1, 1 unread, 1 ping").click();
+    banc.get_by_label("Manage Groupe 0, 4 people here");
+    banc.get_by_label("Groupe 1, 1 unread, 1 ping").click();
     banc.run_steps(3);
     banc.get_by_label("@everyone venez");
-    banc.get_by_label("Groups, Groupe 1");
+    banc.get_by_label("Manage Groupe 1, 2 people here");
+    // Derrière un autre onglet, même le groupe ouvert garde ses messages non lus.
+    banc.get_by_label("Settings").click();
+    banc.run_steps(3);
+    lignes[1].0.send(message(1, "alors ?")).unwrap();
+    banc.run_steps(3);
+    avancer(&mut banc, Duration::from_millis(300));
+    apercu(&mut banc, "67-petit-non-lus");
+    banc.get_by_label("Messages, 1 unread").click();
+    banc.run_steps(3);
+    banc.get_by_label("alors ?");
+    banc.get_by_label("Messages");
 }
 
 #[test]
@@ -399,9 +408,11 @@ fn quelqu_un_ecrit() {
     // Coupé dans les réglages, rien ne part.
     banc.get_by_label("Settings").click();
     banc.run_steps(3);
+    banc.get_by_label("Privacy").click();
+    banc.run_steps(3);
     banc.get_by_label("Show when I'm typing").click();
     banc.run_steps(3);
-    banc.key_press(Key::Escape);
+    banc.get_by_label("Messages").click();
     avancer(&mut banc, Duration::from_millis(3200));
     taper(&mut banc, "Message", "e");
     assert!(ordres.try_iter().all(|o| !matches!(o, Ordre::Ecrit)));

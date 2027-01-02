@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 
 use super::entree::en_fond;
-use super::explorateur::{Cherche, Choix, Explorateur};
+use super::explorateur::{Cherche, Choix, Explorateur, LIGNE};
 use super::matrice::{brasser, peindre_octet};
 use super::panneaux::Suite;
 use super::theme::*;
@@ -37,7 +37,11 @@ impl Vue {
         Self { etat: Rc::new(RefCell::new(Etat::Pixels(pixels))), taille }
     }
 
-    fn texture(&self, ctx: &egui::Context) -> egui::TextureId {
+    pub fn taille(&self) -> Vec2 {
+        self.taille
+    }
+
+    pub fn texture(&self, ctx: &egui::Context) -> egui::TextureId {
         let mut etat = self.etat.borrow_mut();
         if let Etat::Pixels(pixels) = &*etat {
             *etat = Etat::Texture(ctx.load_texture("image", ImageData::Color(pixels.clone()), TextureOptions::LINEAR));
@@ -138,7 +142,7 @@ impl Images {
         if let Some(erreur) = &self.erreur {
             avertissement(ui, erreur, ROUGE);
         }
-        match self.explorateur.montrer(ui, 440.0) {
+        match self.explorateur.montrer(ui, |ui| (ui.ctx().content_rect().height() - 440.0).clamp(LIGNE * 4.0, LIGNE * 8.0)) {
             Choix::Fichier(chemin) => self.preparer(ui, Source::Fichier(chemin)),
             Choix::Ailleurs => self.erreur = None,
             Choix::Aucun => {}

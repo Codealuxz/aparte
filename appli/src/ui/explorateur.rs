@@ -57,8 +57,8 @@ impl Explorateur {
         self.lecture = Some(en_fond(ui, move || lister(&dossier, cherche)));
     }
 
-    /// `occupe` est la hauteur que le reste de la fenêtre prend autour de la liste.
-    pub fn montrer(&mut self, ui: &mut Ui, occupe: f32) -> Choix {
+    /// `hauteur` donne celle de la liste, une fois les raccourcis posés.
+    pub fn montrer(&mut self, ui: &mut Ui, hauteur: impl FnOnce(&Ui) -> f32) -> Choix {
         if let Some(entrees) = self.lecture.as_ref().and_then(|l| l.try_recv().ok()) {
             self.lecture = None;
             self.entrees = entrees;
@@ -66,14 +66,14 @@ impl Explorateur {
         let mut aller = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (nom, dossier) in raccourcis(&self.cle, self.cherche) {
+            for (nom, source, dossier) in raccourcis(&self.cle, self.cherche) {
                 let genre = if self.dossier == dossier { Genre::Principal } else { Genre::Discret };
-                if Bouton::new(nom, genre).encadre().montrer(ui).clicked() {
+                if Bouton::new(nom, genre).avec(source).encadre().montrer(ui).clicked() {
                     aller = Some(dossier);
                 }
             }
         });
-        let hauteur = (ui.ctx().content_rect().height() - occupe).clamp(LIGNE * 4.0, LIGNE * 8.0);
+        let hauteur = hauteur(ui).max(LIGNE * 3.0);
         let choisi = ui.allocate_ui_with_layout(vec2(ui.available_width(), hauteur), Layout::top_down(Align::Min), |ui| self.liste(ui, hauteur)).inner;
         match choisi {
             Some((chemin, false)) if self.cherche == Cherche::Fichiers => match self.choisis.iter().position(|c| *c == chemin) {
@@ -154,7 +154,7 @@ fn ligne(ui: &mut Ui, source: egui::ImageSource<'static>, nom: &str, couleur: eg
     reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-fn raccourcis(cle: &Path, cherche: Cherche) -> Vec<(&'static str, PathBuf)> {
+fn raccourcis(cle: &Path, cherche: Cherche) -> Vec<(&'static str, egui::ImageSource<'static>, PathBuf)> {
     // Sous Linux, ces dossiers portent leur nom traduit.
     const LIEUX: [(&str, &[&str]); 4] = [
         ("Desktop", &["Desktop", "Bureau"]),
@@ -165,7 +165,13 @@ fn raccourcis(cle: &Path, cherche: Cherche) -> Vec<(&'static str, PathBuf)> {
     let maison = std::env::home_dir().unwrap_or_default();
     let trouver = |noms: &[&str]| noms.iter().map(|nom| maison.join(nom)).find(|chemin| chemin.is_dir());
     let utiles = LIEUX.iter().filter(|(libelle, _)| cherche != Cherche::Image || *libelle != "Documents");
-    std::iter::once(("Drive", cle.to_owned())).chain(utiles.filter_map(|(libelle, noms)| Some((*libelle, trouver(noms)?)))).collect()
+    let icone_de = |libelle| match libelle {
+        "Desktop" => icone::ecran(),
+        "Downloads" => icone::telecharger(),
+        "Pictures" => icone::image(),
+        _ => icone::pdf(),
+    };
+    std::iter::once(("Drive", icone::disque(), cle.to_owned())).chain(utiles.filter_map(|(libelle, noms)| Some((*libelle, icone_de(*libelle), trouver(noms)?)))).collect()
 }
 
 fn lister(dossier: &Path, cherche: Cherche) -> Result<Vec<Entree>, &'static str> {

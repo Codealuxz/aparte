@@ -8,6 +8,7 @@ use eframe::egui::{self, Vec2, vec2};
 const TAILLE: Vec2 = vec2(980.0, if INTEGREE { 640.0 } else { 720.0 });
 
 fn main() -> eframe::Result {
+    aparte::vignette::servir_si_demande();
     interdire_vidage_memoire();
     aparte::son::activer();
     // Sous Linux, le script de lancement donne le vrai chemin quand il doit passer par le chargeur du système.

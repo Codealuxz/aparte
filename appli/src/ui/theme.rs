@@ -9,6 +9,8 @@ use eframe::egui::{
 use eframe::egui::emath::GuiRounding;
 use eframe::egui::text_edit::{TextEditOutput, TextEditState};
 
+use super::feu::embraser;
+
 pub const NOIR: Color32 = Color32::BLACK;
 pub const ETEINT: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
 pub const TRAIT: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
@@ -164,7 +166,26 @@ pub mod icone {
         supprimer => "trash.svg",
         repondre => "corner-down-left.svg",
         copier => "copy.svg",
-        derouler => "chevron-down.svg",
+        message => "message.svg",
+        utilisateur => "user.svg",
+        bouclier => "shield.svg",
+        cloche => "bell.svg",
+        cle => "key.svg",
+        info => "info.svg",
+        envoyer => "send.svg",
+        telecharger => "download.svg",
+        sortir => "logout.svg",
+        avancer => "chevron-right.svg",
+        valider => "check.svg",
+        film => "film.svg",
+        musique => "music.svg",
+        pdf => "file-text.svg",
+        texte => "text.svg",
+        colis => "package.svg",
+        ecran => "monitor.svg",
+        disque => "save.svg",
+        appareil => "camera.svg",
+        lire => "play.svg",
     }
 }
 
@@ -185,12 +206,15 @@ pub struct Bouton<'a> {
     genre: Genre,
     icone_seule: bool,
     encadre: bool,
+    large: bool,
+    feu: bool,
+    retourne: bool,
     actif: bool,
 }
 
 impl<'a> Bouton<'a> {
     pub fn new(libelle: &'a str, genre: Genre) -> Self {
-        Self { libelle, icone: None, genre, icone_seule: false, encadre: false, actif: true }
+        Self { libelle, icone: None, genre, icone_seule: false, encadre: false, large: false, feu: false, retourne: false, actif: true }
     }
     /// Seulement l'icône, le libellé passe en bulle d'aide. Pour les petites fenêtres.
     pub fn icone_seule(mut self, icone: ImageSource<'static>) -> Self {
@@ -198,9 +222,29 @@ impl<'a> Bouton<'a> {
         self.icone_seule = true;
         self
     }
+    /// Une icône devant le libellé.
+    pub fn avec(mut self, icone: ImageSource<'static>) -> Self {
+        self.icone = Some(icone);
+        self
+    }
+    /// Toute la largeur de sa colonne.
+    pub fn large(mut self) -> Self {
+        self.large = true;
+        self
+    }
     /// Contour visible au repos, pour un bouton isolé au milieu d'un texte.
     pub fn encadre(mut self) -> Self {
         self.encadre = true;
+        self
+    }
+    /// Il prend feu sous la souris, au lieu de la sélection qui glisse.
+    pub fn en_feu(mut self) -> Self {
+        self.feu = true;
+        self
+    }
+    /// L'icône fait demi-tour : une flèche vers la droite en fait une vers la gauche.
+    pub fn retourne(mut self) -> Self {
+        self.retourne = true;
         self
     }
     pub fn actif(mut self, actif: bool) -> Self {
@@ -211,10 +255,17 @@ impl<'a> Bouton<'a> {
     /// Au survol, une sélection glisse de gauche à droite et inverse les couleurs, comme un texte sélectionné.
     pub fn montrer(self, ui: &mut Ui) -> Response {
         const ICONE: f32 = 18.0;
+        const ECART: f32 = 8.0;
         let plein = self.genre == Genre::Principal || self.encadre;
+        let cote = pixels_entiers(ui.ctx(), ICONE);
+        let devant = if self.icone.is_some() && !self.icone_seule { cote + ECART } else { 0.0 };
         let hauteur = if plein { 40.0 } else { 34.0 };
         let galley = ui.painter().layout_no_wrap(self.libelle.to_owned(), if self.genre == Genre::Principal { gras(14.0) } else { mono(14.0) }, BLANC);
-        let largeur = if self.icone_seule { hauteur } else { galley.size().x + if plein { 36.0 } else { 20.0 } };
+        let largeur = match (self.icone_seule, self.large) {
+            (true, _) => hauteur,
+            (_, true) => ui.available_width(),
+            _ => galley.size().x + devant + if plein { 36.0 } else { 20.0 },
+        };
         let sens = if self.actif { Sense::click() } else { Sense::hover() };
         let (place, reponse) = reserver(ui, vec2(largeur, hauteur), sens);
         reponse.widget_info(|| WidgetInfo::labeled(Role::Button, self.actif, self.libelle));
@@ -229,7 +280,19 @@ impl<'a> Bouton<'a> {
             Genre::Discret => ((NOIR, BLANC, if plein { GRIS } else { NOIR }), (BLANC, NOIR, BLANC)),
             Genre::Danger => ((NOIR, ROUGE, if plein { ROUGE } else { NOIR }), (ROUGE, NOIR, ROUGE)),
         };
-        let selection = Rect::from_min_size(rect.min, vec2(rect.width() * survol, rect.height()));
+        let contenu = |ui: &Ui, encre: Color32| match (&self.icone, self.icone_seule) {
+            (Some(source), true) => Image::new(source.clone()).rotate(if self.retourne { std::f32::consts::PI } else { 0.0 }, Vec2::splat(0.5)).tint(encre).paint_at(ui, centrer(ui, place, Vec2::splat(cote))),
+            _ => {
+                let bloc = centrer(ui, place, galley.size() + vec2(devant, 0.0));
+                if let Some(source) = &self.icone {
+                    let icone = centrer(ui, Rect::from_min_size(pos2(bloc.left(), place.top()), vec2(cote, place.height())), Vec2::splat(cote));
+                    Image::new(source.clone()).tint(encre).paint_at(ui, icone);
+                }
+                ui.painter().galley_with_override_text_color(bloc.min + vec2(devant, 0.0), galley.clone(), encre);
+            }
+        };
+        let brule = self.feu && ui.style().animation_time > 0.0;
+        let selection = Rect::from_min_size(rect.min, vec2(rect.width() * if brule { 0.0 } else { survol }, rect.height()));
         for (zone, (fond, encre, bord)) in [(rect, repos), (selection, actif)] {
             if zone.width() <= 0.0 {
                 continue;
@@ -237,14 +300,12 @@ impl<'a> Bouton<'a> {
             let mut calque = ui.new_child(egui::UiBuilder::new().max_rect(zone));
             calque.set_clip_rect(zone.intersect(ui.clip_rect()));
             calque.painter().rect(rect, 0.0, fond, trait_net(ui.ctx(), bord), StrokeKind::Inside);
-            match (&self.icone, self.icone_seule) {
-                (Some(source), true) => {
-                    let taille = Vec2::splat(pixels_entiers(ui.ctx(), ICONE));
-                    Image::new(source.clone()).tint(encre).paint_at(&calque, centrer(ui, place, taille));
-                }
-                _ => {
-                    calque.painter().galley_with_override_text_color(centrer(ui, place, galley.size()).min, galley.clone(), encre);
-                }
+            contenu(&calque, encre);
+        }
+        if brule {
+            let allume = self.actif && (reponse.hovered() || reponse.has_focus());
+            if embraser(ui, reponse.id.with("feu"), rect, allume) {
+                contenu(ui, ROUGE.lerp_to_gamma(NOIR, survol));
             }
         }
         if reponse.has_focus() {
@@ -308,29 +369,18 @@ pub fn souligner_lien(ui: &Ui, texte: Rect, reponse: &Response, couleur: Color32
     }
 }
 
-pub fn bascule(ui: &mut Ui, actif: &mut bool, libelle: &str, aide: &str) -> Response {
+/// Le rail et son carré, à `t` du chemin entre coupé et allumé.
+pub fn interrupteur(ui: &Ui, place: Pos2, t: f32, cible: bool) -> Rect {
     const RAIL: Vec2 = vec2(40.0, 20.0);
-    let largeur = ui.available_width();
-    let titre = ui.painter().layout(libelle.to_owned(), mono(14.0), BLANC, largeur - 60.0);
-    let note = ui.painter().layout(aide.to_owned(), mono(12.5), GRIS, largeur - 60.0);
-    let bas_titre = titre.size().y + 3.0;
-    let (rect, mut reponse) = reserver(ui, vec2(largeur, bas_titre + note.size().y), Sense::click());
-    if reponse.clicked() {
-        *actif = !*actif;
-        reponse.mark_changed();
-    }
-    reponse.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *actif, libelle));
-    let t = adoucir(ui.ctx().animate_bool(reponse.id, *actif));
-    ui.painter().galley(rect.min, titre, BLANC);
-    ui.painter().galley(rect.min + vec2(0.0, bas_titre), note, GRIS);
-    let rail = Rect::from_min_size(pos2(rect.right() - RAIL.x, rect.top()), RAIL);
+    let t = adoucir(t);
+    let rail = Rect::from_min_size(place.round_to_pixels(ui.pixels_per_point()), RAIL.round_to_pixels(ui.pixels_per_point()));
     ui.painter().rect(rail, 0.0, NOIR.lerp_to_gamma(BLANC, t), trait_net(ui.ctx(), GRIS.lerp_to_gamma(BLANC, t)), StrokeKind::Inside);
     let curseur = Rect::from_min_size(rail.min + vec2(4.0 + 20.0 * t, 4.0), vec2(12.0, 12.0));
     ui.painter().rect_filled(curseur, 0.0, GRIS.lerp_to_gamma(NOIR, t));
-    if reponse.has_focus() {
+    if cible {
         cerner(ui, rail);
     }
-    reponse.on_hover_cursor(CursorIcon::PointingHand)
+    rail
 }
 
 /// Deux choix exclusifs côte à côte. La sélection blanche glisse de l'un à l'autre.

@@ -204,17 +204,17 @@ fn on_clique_exactement_sur_ce_qui_est_dessine() {
             assert_eq!(choisi.get(), attendu, "clic en {pixel:?}");
         }
 
-        let allume = Rc::new(Cell::new(false));
-        let etat = allume.clone();
-        let mut banc_bascule = banc(echelle, (240.0, 90.0), false, move |ui| {
-            let mut actif = etat.get();
-            poser(ui, decalage, |ui| theme::bascule(ui, &mut actif, "Sound", "Two notes"));
-            etat.set(actif);
-        });
-        let [_, haut, droite, _] = cadre(&banc_bascule.render().unwrap());
-        for (pixel, attendu) in [((droite, haut), true), ((droite, haut - 1), false), ((droite + 2, haut + 3), false)] {
-            cliquer(&mut banc_bascule, pixel);
-            assert_eq!(allume.take(), attendu, "clic en {pixel:?}");
+        for allume in [0.0, 1.0] {
+            let mut banc_interrupteur = banc(echelle, (240.0, 90.0), false, move |ui| {
+                poser(ui, decalage, |ui| theme::interrupteur(ui, ui.max_rect().min, allume, false));
+            });
+            let image = banc_interrupteur.render().unwrap();
+            let rail = cadre(&image);
+            assert_eq!([rail[2] - rail[0] + 1, rail[3] - rail[1] + 1], [40.0, 20.0].map(|cote| (cote * echelle).round() as u32), "l'interrupteur change de taille");
+            if allume == 0.0 {
+                let bords = epaisseurs(&image, rail);
+                assert!(bords.iter().all(|bord| *bord == bords[0]), "contour inégal : {bords:?}");
+            }
         }
 
         let mut texte = String::new();

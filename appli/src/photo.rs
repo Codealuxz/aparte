@@ -45,10 +45,14 @@ pub fn preparer(source: Source) -> Result<Photo, String> {
             DynamicImage::ImageRgba8(RgbaImage::from_raw(largeur, hauteur, octets).ok_or("The copied image can't be read.")?)
         }
     };
+    comprimer(&image, COTE_MAX)
+}
+
+/// Un JPEG que `relire` accepte, au plus de cette taille.
+pub(crate) fn comprimer(image: &DynamicImage, mut cote: u32) -> Result<Photo, String> {
     if image.width() == 0 || image.height() == 0 {
         return Err("This image is empty.".into());
     }
-    let mut cote = COTE_MAX;
     while cote >= 400 {
         let reduite = aplatir(if image.width().max(image.height()) > cote { image.resize(cote, cote, FilterType::CatmullRom) } else { image.clone() });
         for qualite in QUALITES {
@@ -83,7 +87,7 @@ pub fn apercu(octets: &[u8]) -> Result<ColorImage, String> {
     Ok(en_pixels(&aplatir(if image.width().max(image.height()) > COTE_MAX { image.resize(COTE_MAX, COTE_MAX, FilterType::CatmullRom) } else { image })))
 }
 
-fn decoder(source: impl BufRead + Seek) -> Result<DynamicImage, String> {
+pub(crate) fn decoder(source: impl BufRead + Seek) -> Result<DynamicImage, String> {
     let lecteur = ImageReader::new(source).with_guessed_format().map_err(|_| ILLISIBLE)?;
     // Le format vient du contenu : un fichier renommé ne choisit pas son décodeur.
     if !matches!(lecteur.format(), Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif)) {

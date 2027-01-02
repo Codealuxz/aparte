@@ -1,11 +1,11 @@
 //! Fabrique les icônes de l'appli à partir du SVG : `cargo run --example icones -- <dossier de sortie>`.
 
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Resolvers, Tree};
+use resvg::usvg::{Options, Tree};
 
 fn main() {
     let sortie = std::path::PathBuf::from(std::env::args().nth(1).expect("dossier de sortie attendu"));
-    let arbre = Tree::from_str(include_str!("../ressources/icone.svg"), &Options::default(), &Resolvers::default()).unwrap();
+    let arbre = Tree::from_str(include_str!("../ressources/icone.svg"), &Options::default()).unwrap();
     let rendre = |taille: u32| {
         let mut image = Pixmap::new(taille, taille).unwrap();
         let echelle = taille as f32 / arbre.size().width();

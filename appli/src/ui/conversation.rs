@@ -1,4 +1,4 @@
-//! L'écran de discussion : les groupes, les présents, les messages, la saisie.
+//! L'écran une fois le coffre ouvert : les trois onglets, et celui des messages avec ses groupes, ses présents et sa saisie.
 
 use std::ops::Range;
 use std::time::{Duration, Instant, SystemTime};
@@ -12,12 +12,14 @@ use eframe::egui::{
 
 use super::annonce::{Annonces, Origine, Quoi, a_le_clavier};
 use super::barre::{self, deplacer_fenetre};
+use super::cadre::{self, LARGEUR_COTE, LARGEUR_DEUX_COLONNES, LARGEUR_ETROITE, Noms, Onglet, peindre_compte, sans_trait};
 use super::coffre_fort::CoffreFort;
 use super::billet::{BORD, Marge, peindre_extrait};
 use super::fil::{Fil, Present, connecter};
 use super::images::Images;
 use super::matrice::{TAILLE_NOM, peindre_empreinte, peindre_nom};
 use super::panneaux::{Panneau, Situation, Suite};
+use super::reglages::Reglages;
 use super::theme::*;
 use crate::adresse::Adresse;
 use crate::coffre::{Coffre, Contenu};
@@ -29,16 +31,25 @@ use crate::session::TEXTE_MAX;
 
 /// Une rafale de changements de pseudo ne doit ni user la clé USB, ni figer la fenêtre à chaque écriture.
 const DELAI_ECRITURE: Duration = Duration::from_secs(30);
-const LARGEUR_COTE: f32 = 224.0;
-const LARGEUR_DEUX_COLONNES: f32 = 760.0;
-const HAUTEUR_BARRE: f32 = 52.0;
-const HAUTEUR_BANDEAU: f32 = 42.0;
 const VEILLE: Duration = Duration::from_secs(10 * 60);
 const CONTROLE_VEILLE: Duration = Duration::from_secs(5);
 
 fn champ_message() -> egui::Id {
     egui::Id::unique("saisie-message")
 }
+
+/// La ligne de ceux qui écrivent, entre les messages et la saisie.
+pub const HAUTEUR_FRAPPE: f32 = 22.0;
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Page {
+    #[default]
+    Messages,
+    Coffre,
+    Reglages,
+}
+
+const PAGES: [(Page, &str); 3] = [(Page::Messages, "Messages"), (Page::Coffre, "Vault"), (Page::Reglages, "Settings")];
 
 pub enum Sortie {
     Rester,
@@ -50,7 +61,11 @@ pub struct Conversation {
     /// Dans le même ordre que les groupes du coffre.
     fils: Vec<Fil>,
     actif: usize,
+    page: Page,
     panneau: Option<Panneau>,
+    reglages: Reglages,
+    /// Reste en vie derrière un autre onglet tant qu'un transfert n'est pas fini.
+    coffre_fort: Option<Box<CoffreFort>>,
     derniere_action: Activite,
     annonces: Annonces,
     /// Le rang surligné dans la liste des « @ », et le « @ » dont la liste a été fermée.
@@ -81,10 +96,13 @@ impl Conversation {
         reduire_animations(ctx, coffre.contenu.animations_reduites);
         assert_eq!(coffre.contenu.groupes.len(), reseaux.len(), "un lien par groupe");
         Self {
+            reglages: Reglages::new(&coffre),
             coffre,
             fils: reseaux.into_iter().map(Fil::new).collect(),
             actif: 0,
+            page: Page::default(),
             panneau: None,
+            coffre_fort: None,
             derniere_action: Activite::maintenant(),
             annonces: Annonces::default(),
             choix_ping: 0,
@@ -106,21 +124,18 @@ impl Conversation {
         }
 
         let large = ui.max_rect().width() >= LARGEUR_DEUX_COLONNES;
-        let sans_trait = |panneau: Panel| panneau.resizable(false).show_separator_line(false).frame(Frame::NONE);
-        let verrouiller = sans_trait(Panel::top("barre").exact_size(HAUTEUR_BARRE + barre::HAUTEUR)).show(ui, |ui| self.barre(ui, large)).inner;
-        if large {
-            sans_trait(Panel::left("presents").exact_size(LARGEUR_COTE)).show(ui, |ui| self.cote(ui));
-        } else {
-            sans_trait(Panel::top("bandeau").exact_size(HAUTEUR_BANDEAU)).show(ui, |ui| self.bandeau(ui));
-        }
-        sans_trait(Panel::bottom("saisie")).show(ui, |ui| self.composer(ui));
-        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-            let attentif = self.attentif(ui);
-            if let Some(panneau) = self.fils[self.actif].montrer(ui, &self.coffre, self.actif, attentif) {
-                self.panneau = Some(panneau);
+        let haut = Panel::top("barre").exact_size(cadre::HAUTEUR_BARRE + barre::HAUTEUR);
+        let verrouiller = sans_trait(haut).show(ui, |ui| self.barre(ui, large)).inner;
+        match self.page {
+            Page::Messages => self.messages(ui, large),
+            Page::Coffre => self.coffre_fort(ui, large),
+            Page::Reglages => {
+                if large { cadre::colonne(ui, |ui| self.reglages.menu(ui)) } else { cadre::bandeau(ui, |ui| self.reglages.rangee(ui)) }
+                let suite = self.reglages.montrer(ui, &mut self.coffre);
+                self.suivre(ui.ctx(), suite);
             }
-        });
-        self.deposer_image(ui);
+        }
+        self.recevoir_depot(ui);
         self.ouvrir_panneau(ui);
         if let Some(secret) = self.annonces.montrer(ui.ctx())
             && let Some(rang) = self.coffre.contenu.groupes.iter().position(|g| g.secret == secret)
@@ -130,10 +145,36 @@ impl Conversation {
         if verrouiller { Sortie::Verrouiller(None) } else { Sortie::Rester }
     }
 
+    fn messages(&mut self, ui: &mut Ui, large: bool) {
+        if large {
+            cadre::colonne(ui, |ui| self.cote(ui));
+        } else {
+            cadre::bandeau(ui, |ui| self.bandeau(ui));
+        }
+        cadre::entete(ui, |ui, place| self.entete(ui, place, large));
+        sans_trait(Panel::bottom("saisie")).show(ui, |ui| self.composer(ui));
+        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+            let attentif = self.attentif(ui);
+            if let Some(panneau) = self.fils[self.actif].montrer(ui, &self.coffre, self.actif, attentif) {
+                self.panneau = Some(panneau);
+            }
+        });
+    }
+
+    fn coffre_fort(&mut self, ui: &mut Ui, large: bool) {
+        let lisible = self.attentif(ui);
+        let coffre_fort = self.coffre_fort.get_or_insert_with(|| Box::new(CoffreFort::new(ui.ctx(), &self.coffre)));
+        if large { cadre::colonne(ui, |ui| coffre_fort.menu(ui)) } else { cadre::bandeau(ui, |ui| coffre_fort.rangee(ui)) }
+        coffre_fort.montrer(ui, lisible);
+    }
+
     /// Tourne aussi quand la fenêtre est cachée : sans ça, le chat resterait ouvert derrière les autres fenêtres.
     pub fn veiller(&mut self, ctx: &egui::Context) -> Sortie {
         self.ecouter(ctx);
         self.annonces.veiller(ctx);
+        if let Some(coffre_fort) = &mut self.coffre_fort {
+            coffre_fort.veiller(ctx);
+        }
         for fil in &mut self.fils {
             if fil.a_enregistrer.is_some_and(|depuis| depuis.elapsed() >= DELAI_ECRITURE) {
                 fil.enregistrer(&self.coffre);
@@ -158,7 +199,7 @@ impl Conversation {
                 liberer_images(ctx);
             }
             for nouvelle in nouvelles {
-                if rang != self.actif {
+                if rang != self.actif || self.page != Page::Messages {
                     fil.non_lus += 1;
                     fil.pings += usize::from(nouvelle.quoi == Quoi::Ping);
                 }
@@ -172,7 +213,23 @@ impl Conversation {
         }
     }
 
+    pub fn ouvrir_page(&mut self, page: Page) {
+        if page == self.page {
+            return;
+        }
+        self.page = page;
+        self.panneau = None;
+        // Un code à moitié tapé ne reste pas en mémoire derrière un autre onglet.
+        self.reglages.reprendre(&self.coffre);
+        // Revenir au coffre-fort retrouve son transfert, et sinon la liste à jour.
+        self.coffre_fort.take_if(|coffre_fort| !coffre_fort.quitter());
+        if page == Page::Messages {
+            (self.fils[self.actif].non_lus, self.fils[self.actif].pings) = (0, 0);
+        }
+    }
+
     fn changer_groupe(&mut self, ctx: &egui::Context, rang: usize) {
+        self.ouvrir_page(Page::Messages);
         if rang == self.actif {
             return;
         }
@@ -190,94 +247,98 @@ impl Conversation {
         a_le_clavier(ui.ctx()) || !self.coffre.contenu.brouiller_en_arriere_plan
     }
 
-    /// La barre du haut : le nom, le groupe ouvert, les actions.
+    /// La barre du haut : le nom, les trois onglets, le verrou.
     fn barre(&mut self, ui: &mut Ui, large: bool) -> bool {
         const PAS: f32 = 2.5;
         deplacer_fenetre(ui, ui.max_rect());
         let rect = ui.max_rect().with_min_y(ui.max_rect().top() + barre::HAUTEUR);
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, trait_net(ui.ctx(), TRAIT));
-        let haut = rect.center().y - TAILLE_NOM.1 * PAS / 2.0 - 1.0;
-        peindre_nom(ui.painter(), pos2(rect.left() + BORD, haut), PAS);
-
-        let boutons = [
-            ("Invite", icone::inviter(), Genre::Discret),
-            ("Vault", icone::coffre_fort(), Genre::Discret),
-            ("Settings", icone::reglages(), Genre::Discret),
-            ("Burn", icone::bruler(), Genre::Danger),
-            ("Lock", icone::cadenas(), Genre::Discret),
-        ];
-        let mut verrouiller = false;
-        let zone = rect.shrink2(vec2(if large { 10.0 } else { 8.0 }, 0.0));
-        let libre = ui.scope_builder(UiBuilder::new().max_rect(zone).layout(egui::Layout::right_to_left(Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (libelle, source, genre) in boutons.into_iter().rev() {
-                let bouton = Bouton::new(libelle, genre);
-                let bouton = if large { bouton } else { bouton.icone_seule(source) };
-                if bouton.montrer(ui).clicked() {
-                    match libelle {
-                        "Invite" => self.panneau = Some(Panneau::inviter(&self.coffre, self.actif)),
-                        "Vault" => self.panneau = Some(Panneau::CoffreFort(Box::new(CoffreFort::new(ui.ctx(), &self.coffre)))),
-                        "Settings" => self.panneau = Some(Panneau::reglages(&self.coffre)),
-                        "Burn" => self.panneau = Some(Panneau::Bruler),
-                        _ => verrouiller = true,
-                    }
-                }
-            }
-            ui.cursor().right()
-        });
         if large {
-            let nom = &self.coffre.contenu.groupes[self.actif].nom;
-            let gauche = rect.left() + LARGEUR_COTE + BORD;
-            let texte = ecrire_ligne(ui, pos2(gauche, rect.center().y), Align2::LEFT_CENTER, nom, gras(15.0), BLANC, (libre.inner - gauche - 16.0).max(40.0));
-            let lien = ui.interact(texte.expand2(vec2(6.0, 8.0)), ui.scope_id().with("groupe"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Manage {nom}")));
-            souligner_lien(ui, texte, &lien, BLANC);
-            if lien.clicked() {
-                self.panneau = Some(Panneau::groupe(&self.coffre, self.actif));
-            }
+            peindre_nom(ui.painter(), pos2(rect.left() + BORD, rect.center().y - TAILLE_NOM.1 * PAS / 2.0 - 1.0), PAS);
         }
-        verrouiller
+
+        let attend = self.fils.iter().fold((0, 0), |(n, p), fil| (n + fil.non_lus, p + fil.pings));
+        let transfert = self.coffre_fort.as_ref().filter(|_| self.page != Page::Coffre).and_then(|c| c.transfert());
+        let liste = PAGES.map(|(page, nom)| Onglet {
+            nom: nom.into(),
+            icone: Some(match page {
+                Page::Messages => icone::message(),
+                Page::Coffre => icone::coffre_fort(),
+                Page::Reglages => icone::reglages(),
+            }),
+            attend: if page == Page::Messages { attend } else { (0, 0) },
+            droite: if page == Page::Coffre { transfert.map_or_else(String::new, |part| format!("{:.0}%", part * 100.0)) } else { String::new() },
+        });
+        let ouverte = PAGES.iter().position(|(page, _)| *page == self.page).unwrap_or(0);
+        let gauche = rect.left() + if large { LARGEUR_COTE } else { 4.0 };
+        let place = Rect::from_min_max(pos2(gauche, rect.top()), pos2(rect.right(), rect.bottom() - 1.0));
+        let noms = if large { Noms::Tous } else { Noms::Ouvert };
+        let onglets = UiBuilder::new().id_salt("onglets").max_rect(place).layout(egui::Layout::left_to_right(Align::Center));
+        if let Some(rang) = ui.scope_builder(onglets, |ui| cadre::onglets(ui, "pages", &liste, ouverte, noms)).inner {
+            self.ouvrir_page(PAGES[rang].0);
+        }
+        let verrou = UiBuilder::new().id_salt("verrou").max_rect(rect.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::right_to_left(Align::Center));
+        ui.scope_builder(verrou, |ui| en_tete("Lock", Genre::Discret, icone::cadenas(), large).montrer(ui).clicked()).inner
     }
 
-    /// En petit, la colonne de gauche n'a pas la place : le groupe ouvert et ses présents tiennent sur une ligne.
+    /// En petit, la colonne de gauche n'a pas la place : ses groupes se suivent sur une ligne.
     fn bandeau(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, trait_net(ui.ctx(), TRAIT));
-        let presents = compter(self.fil().presents.len());
-        let compte = ui.painter().layout_no_wrap(presents.clone(), mono(12.5), BLANC);
-        let droite = Rect::from_min_max(pos2(rect.right() - BORD - compte.size().x, rect.top()), pos2(rect.right() - BORD, rect.bottom() - 1.0));
-        let gauche = Rect::from_min_max(pos2(rect.left() + BORD, rect.top()), pos2(droite.left() - 16.0, rect.bottom() - 1.0));
+        let liste: Vec<_> = self.fils.iter().zip(&self.coffre.contenu.groupes).map(|(fil, groupe)| Onglet {
+            nom: groupe.nom.clone(),
+            icone: matches!(fil.lien, Lien::Coupe { .. }).then(icone::alerte),
+            attend: (fil.non_lus, fil.pings),
+            droite: String::new(),
+        }).collect();
+        let bouton = Rect::from_min_max(pos2(rect.right() - 46.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom() - 1.0));
+        let choisi = ui.scope_builder(UiBuilder::new().id_salt("groupes").max_rect(rect.with_max_x(bouton.left())), |ui| cadre::rangee(ui, "groupes", &liste, self.actif)).inner;
+        let ajouter = UiBuilder::new().id_salt("ajouter").max_rect(bouton).layout(egui::Layout::right_to_left(Align::Center));
+        if ui.scope_builder(ajouter, |ui| Bouton::new("New group", Genre::Discret).icone_seule(icone::ajouter()).montrer(ui).clicked()).inner {
+            self.panneau = Some(Panneau::groupes(&self.coffre, self.actif));
+        }
+        if let Some(rang) = choisi {
+            self.changer_groupe(ui.ctx(), rang);
+        }
+    }
 
-        let (non_lus, pings) = self.fils.iter().fold((0, 0), |(n, p), fil| (n + fil.non_lus, p + fil.pings));
+    /// Le groupe ouvert, qui mène à sa fiche, et ce qu'on peut en faire.
+    fn entete(&mut self, ui: &mut Ui, place: Rect, large: bool) {
+        let boutons = UiBuilder::new().id_salt("actions").max_rect(place).layout(egui::Layout::right_to_left(Align::Center));
+        let libre = ui.scope_builder(boutons, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let nommes = place.width() > LARGEUR_ETROITE;
+            if en_tete("Burn", Genre::Danger, icone::bruler(), nommes).en_feu().montrer(ui).clicked() {
+                self.panneau = Some(Panneau::Bruler);
+            }
+            if en_tete("Invite", Genre::Discret, icone::inviter(), nommes).montrer(ui).clicked() {
+                self.panneau = Some(Panneau::inviter(&self.coffre, self.actif));
+            }
+            ui.cursor().right() - place.left() - 16.0
+        });
         let nom = &self.coffre.contenu.groupes[self.actif].nom;
-        let groupes = ui.interact(gauche, ui.scope_id().with("groupes"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        groupes.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Groups, {nom}")));
-        let texte = ecrire_ligne(ui, gauche.left_center(), Align2::LEFT_CENTER, nom, gras(14.5), BLANC, gauche.width() - 64.0);
-        souligner_lien(ui, texte, &groupes, BLANC);
-        peindre_icone(ui, icone::derouler(), pos2(texte.right() + 14.0, gauche.center().y), 14.0, GRIS);
-        peindre_compte(ui, pos2(texte.right() + 28.0, gauche.center().y), Align2::LEFT_CENTER, non_lus, pings);
-
-        let membres = ui.interact(droite, ui.scope_id().with("membres"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        membres.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Manage {nom}, {presents}")));
-        let teinte = GRIS.lerp_to_gamma(BLANC, ui.ctx().animate_bool(membres.id.with("teinte"), membres.hovered() || membres.has_focus()));
-        ui.painter().galley_with_override_text_color(pos2(droite.left(), droite.center().y - compte.size().y / 2.0), compte, teinte);
-
-        if groupes.clicked() {
-            self.panneau = Some(Panneau::groupes(&self.coffre, self.actif, true));
-        } else if membres.clicked() {
+        let presents = compter(self.fil().presents.len());
+        // À côté de la colonne, qui les compte déjà, ce serait une répétition.
+        let compte = if large { None } else { Some(ui.painter().layout_no_wrap(presents.clone(), mono(12.5), GRIS)) };
+        let place_compte = compte.as_ref().map_or(0.0, |galley| galley.size().x + 12.0);
+        let texte = ecrire_ligne(ui, place.left_center(), Align2::LEFT_CENTER, nom, gras(19.0), BLANC, (libre.inner - place_compte).max(40.0));
+        if let Some(galley) = compte {
+            ui.painter().galley(pos2(texte.right() + 12.0, place.center().y - galley.size().y / 2.0 + 1.0), galley, GRIS);
+        }
+        let lien = ui.interact(texte.expand2(vec2(6.0, 8.0)), ui.scope_id().with("groupe"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        lien.widget_info(|| WidgetInfo::labeled(Role::Button, true, if large { format!("Manage {nom}") } else { format!("Manage {nom}, {presents}") }));
+        souligner_lien(ui, texte, &lien, BLANC);
+        if lien.clicked() {
             self.panneau = Some(Panneau::groupe(&self.coffre, self.actif));
         }
     }
 
     fn cote(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
-        ui.painter().vline(rect.right() - 0.5, rect.y_range(), trait_net(ui.ctx(), TRAIT));
         let (mut ouvrir, mut choisi) = (None, None);
-        ui.spacing_mut().item_spacing.y = 0.0;
         ui.add_space(10.0);
         ui.allocate_ui_with_layout(vec2(rect.width() - 8.0, 34.0), egui::Layout::right_to_left(Align::Center), |ui| {
             if Bouton::new("New group", Genre::Discret).icone_seule(icone::ajouter()).montrer(ui).clicked() {
-                ouvrir = Some(Panneau::groupes(&self.coffre, self.actif, false));
+                ouvrir = Some(Panneau::groupes(&self.coffre, self.actif));
             }
             ui.painter().text(pos2(rect.left() + BORD, ui.max_rect().center().y), Align2::LEFT_CENTER, "Groups", mono(12.5), GRIS);
         });
@@ -326,7 +387,7 @@ impl Conversation {
     /// Qui écrit. La place est toujours réservée : le fil ne saute pas quand quelqu'un commence.
     fn frappes(&mut self, ui: &mut Ui, marge: &Marge) {
         const PERIODE: f64 = 1.2;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HAUTEUR_FRAPPE), Sense::hover());
         let Some(texte) = self.fils[self.actif].frappes(ui.ctx()) else { return };
         let anime = ui.style().animation_time > 0.0;
         let temps = ui.input(|i| i.time);
@@ -476,7 +537,8 @@ impl Conversation {
         const MARGE: Margin = Margin::symmetric(0, 17);
         const HAUTEUR_MIN: f32 = 52.0;
         const HAUTEUR_MAX: f32 = 160.0;
-        let place_bouton = if ui.available_width() < 520.0 { 128.0 } else { 136.0 };
+        let etroit = ui.available_width() < LARGEUR_ETROITE;
+        let place_bouton = if etroit { 96.0 } else { 162.0 };
         let largeur = ui.available_width() - marge.texte - place_bouton - 8.0;
         // La zone grandit avec le texte, puis défile dans son cadre.
         let contenu = ui.painter().layout(self.fil().saisie.clone(), mono(14.5), BLANC, largeur).size().y;
@@ -533,7 +595,7 @@ impl Conversation {
         }
         let coin = Rect::from_min_size(pos2(zone.right() - place_bouton - 6.0, zone.bottom() - HAUTEUR_MIN), vec2(place_bouton - 6.0, HAUTEUR_MIN));
         let ui = &mut ui.new_child(UiBuilder::new().max_rect(coin).layout(egui::Layout::right_to_left(Align::Center)));
-        envoyer |= Bouton::new("Send", Genre::Principal).actif(pret).montrer(ui).clicked();
+        envoyer |= en_tete("Send", Genre::Principal, icone::envoyer(), !etroit).actif(pret).montrer(ui).clicked();
         if Bouton::new("Send an image", Genre::Discret).icone_seule(icone::image()).actif(!seul).montrer(ui).clicked() {
             self.choisir_image(ui, None);
         }
@@ -554,11 +616,17 @@ impl Conversation {
         self.panneau = Some(Panneau::Images(images));
     }
 
-    /// Une image glissée sur la fenêtre, ou collée.
-    fn deposer_image(&mut self, ui: &mut Ui) {
-        if let Some(Panneau::CoffreFort(coffre_fort)) = &mut self.panneau {
-            return coffre_fort.glisser(ui);
+    /// Ce qu'on glisse sur la fenêtre va là où on est : dans la discussion, ou dans le coffre-fort.
+    fn recevoir_depot(&mut self, ui: &mut Ui) {
+        match (self.page, &mut self.coffre_fort) {
+            (Page::Messages, _) => self.deposer_image(ui),
+            (Page::Coffre, Some(coffre_fort)) => coffre_fort.glisser(ui),
+            _ => {}
         }
+    }
+
+    /// Une image glissée, ou collée.
+    fn deposer_image(&mut self, ui: &mut Ui) {
         let (survol, depot) = ui.input(|i| {
             let collee = i.events.iter().find_map(|e| if let Event::PasteImage(pixels) = e { Some(Source::Pixels(pixels.clone())) } else { None });
             (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.first().map(|f| Source::Fichier(f.path().to_owned())).or(collee))
@@ -579,43 +647,47 @@ impl Conversation {
 
     fn ouvrir_panneau(&mut self, ui: &mut Ui) {
         let Some(mut panneau) = self.panneau.take() else { return };
-        let etats: Vec<_> = self.fils.iter().map(|fil| (fil.non_lus, fil.pings, matches!(fil.lien, Lien::Coupe { .. }))).collect();
-        let situation = Situation { rang: self.actif, presents: &self.fils[self.actif].presents, groupes: &etats, lisible: self.attentif(ui) };
-        match panneau.montrer(ui, &mut self.coffre, situation) {
-            Suite::Rester => self.panneau = Some(panneau),
-            Suite::Fermer => {}
+        let situation = Situation { presents: &self.fils[self.actif].presents, lisible: self.attentif(ui) };
+        let suite = panneau.montrer(ui, &mut self.coffre, situation);
+        if matches!(suite, Suite::Rester | Suite::Confiance(_)) {
+            self.panneau = Some(panneau);
+        }
+        self.suivre(ui.ctx(), suite);
+    }
+
+    fn suivre(&mut self, ctx: &egui::Context, suite: Suite) {
+        match suite {
+            Suite::Rester | Suite::Fermer => {}
             Suite::Pseudo => {
                 for fil in &self.fils {
                     fil.reseau.ordonner(Ordre::Pseudo(self.coffre.contenu.pseudo.clone()));
                 }
-                self.panneau = Some(panneau);
             }
             Suite::Confiance(cle) => {
                 for fil in &mut self.fils {
                     fil.rejuger(&self.coffre.contenu, cle);
                 }
-                self.panneau = Some(panneau);
             }
             Suite::Image(photo) => self.fils[self.actif].envoyer_image(photo),
             Suite::Ouvrir(suivant) => self.panneau = Some(suivant),
-            Suite::ChangerGroupe(rang) => self.changer_groupe(ui.ctx(), rang),
+            Suite::ChangerGroupe(rang) => self.changer_groupe(ctx, rang),
             Suite::GroupeAjoute => {
                 let contenu = &self.coffre.contenu;
-                self.fils.extend(contenu.groupes[self.fils.len()..].iter().map(|groupe| Fil::new(connecter(ui.ctx(), contenu, groupe))));
-                self.changer_groupe(ui.ctx(), self.fils.len() - 1);
+                self.fils.extend(contenu.groupes[self.fils.len()..].iter().map(|groupe| Fil::new(connecter(ctx, contenu, groupe))));
+                self.changer_groupe(ctx, self.fils.len() - 1);
             }
             Suite::GroupeQuitte(rang) => {
                 // Sa connexion se ferme avec lui.
                 self.fils.remove(rang);
                 let suivant = rang.saturating_sub(1);
                 self.actif = usize::MAX;
-                self.changer_groupe(ui.ctx(), suivant);
-                liberer_images(ui.ctx());
+                self.changer_groupe(ctx, suivant);
+                liberer_images(ctx);
             }
             Suite::Bruler => {
                 self.fils[self.actif].bruler();
-                oublier_historique(ui.ctx(), champ_message());
-                liberer_images(ui.ctx());
+                oublier_historique(ctx, champ_message());
+                liberer_images(ctx);
             }
         }
     }
@@ -637,15 +709,17 @@ fn compter(autres: usize) -> String {
     }
 }
 
+/// Un bouton des barres : son icône, et son libellé quand il y a la place.
+fn en_tete<'a>(libelle: &'a str, genre: Genre, icone: egui::ImageSource<'static>, nomme: bool) -> Bouton<'a> {
+    let bouton = Bouton::new(libelle, genre);
+    if nomme { bouton.avec(icone) } else { bouton.icone_seule(icone) }
+}
+
 /// Un groupe dans une liste : son nom, et ce qui y attend. Renvoie vrai quand on le choisit.
-pub fn ligne_groupe(ui: &mut Ui, nom: &str, ouvert: bool, non_lus: usize, pings: usize, coupe: bool) -> bool {
-    let (rect, reponse) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+fn ligne_groupe(ui: &mut Ui, nom: &str, ouvert: bool, non_lus: usize, pings: usize, coupe: bool) -> bool {
+    let (rect, reponse) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let survol = ui.ctx().animate_bool(reponse.id.with("survol"), reponse.hovered() || reponse.has_focus());
-    // Le dernier point à droite est le filet de la colonne.
-    ui.painter().rect_filled(rect.with_max_x(rect.right() - 1.0), 0.0, NOIR.lerp_to_gamma(ETEINT, if ouvert { 1.0 } else { survol }));
-    if ouvert {
-        ui.painter().rect_filled(rect.with_max_x(rect.left() + 3.0), 0.0, BLANC);
-    }
+    cadre::fond_de_ligne(ui, rect, reponse.id, ouvert, survol);
     let attend = non_lus > 0;
     let compte = peindre_compte(ui, pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, non_lus, pings);
     let mut droite = compte.map_or(rect.right() - 12.0, |place| place.left() - 8.0);
@@ -663,21 +737,6 @@ pub fn ligne_groupe(ui: &mut Ui, nom: &str, ouvert: bool, non_lus: usize, pings:
     let libelle = format!("Group {nom}{}", etat.into_iter().flatten().collect::<String>());
     reponse.widget_info(|| WidgetInfo::selected(Role::Button, true, ouvert, &libelle));
     reponse.on_hover_cursor(CursorIcon::PointingHand).clicked()
-}
-
-/// Les messages en attente. Un ping inverse les couleurs, pour se voir sans compter.
-fn peindre_compte(ui: &Ui, place: egui::Pos2, ancrage: Align2, non_lus: usize, pings: usize) -> Option<Rect> {
-    if non_lus == 0 {
-        return None;
-    }
-    let ecrire = |n: usize| if n > 99 { "99+".to_owned() } else { n.to_string() };
-    let texte = if pings > 0 { format!("@{}", ecrire(pings)) } else { ecrire(non_lus) };
-    let galley = ui.painter().layout_no_wrap(texte, gras(11.5), BLANC);
-    let rect = ancrage.anchor_size(place, vec2((galley.size().x + 10.0).max(20.0), 18.0));
-    let (fond, encre) = if pings > 0 { (BLANC, NOIR) } else { (TRAIT, BLANC) };
-    ui.painter().rect_filled(rect, 0.0, fond);
-    ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, encre);
-    Some(rect)
 }
 
 /// L'utilisateur, puis les présents. Renvoie la fiche de celui sur qui on clique.

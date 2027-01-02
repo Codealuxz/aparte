@@ -17,6 +17,7 @@ use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 use crate::coffre::{Coffre, hasard};
+use crate::vignette::{self, Atelier, Corps, LIMITE_MEMOIRE, Recette, Vignette};
 
 pub const DOSSIER: &str = "coffre-fort";
 
@@ -32,6 +33,23 @@ const PAS_SYNCHRO: usize = 8 * MORCEAU;
 
 const CHIFFRE: &str = "aparte";
 const PROVISOIRE: &str = "provisoire";
+const VIGNETTE: &str = "vignette";
+
+const MAGIE_VIGNETTE: &[u8; 8] = b"APVIGN1\0";
+/// La taille d'un aperçu en dirait long sur ce qu'il montre : elle est arrondie.
+const PALIER_VIGNETTE: usize = 16 * 1024;
+const DEBUT_VIGNETTE: usize = MAGIE_VIGNETTE.len() + TAILLE_SEL;
+/// À augmenter quand l'appli apprend à montrer de nouveaux fichiers : ceux qui n'avaient rien seront réessayés.
+const VERSION_VIGNETTE: u8 = 1;
+/// Une clé passe d'un système à l'autre, et chacun sait montrer des fichiers que les autres ne lisent pas.
+const SYSTEME: u8 = if cfg!(target_os = "macos") {
+    1
+} else if cfg!(windows) {
+    2
+} else {
+    4
+};
+const TOUS_LES_SYSTEMES: u8 = 0xFF;
 /// La plus petite limite des systèmes courants : 255 octets sous Linux.
 const NOM_MAX: usize = 255;
 const EXTENSION_MAX: usize = 24;
@@ -184,6 +202,12 @@ pub struct Inventaire {
     pub illisibles: usize,
 }
 
+/// Un aperçu relu sur la clé, et les systèmes qui ont déjà essayé de le faire avec cette version.
+struct VignetteRangee {
+    vignette: Vignette,
+    essais: u8,
+}
+
 struct Ouvert {
     source: File,
     cle: Zeroizing<[u8; 32]>,
@@ -215,10 +239,11 @@ impl Reserve {
         [&b"aparte/coffre-fort/en-tete"[..], b"aparte/coffre-fort/contenu"].map(|usage| deriver(Some(sel), &self.cle, usage))
     }
 
-    /// Ce qu'une clé arrachée ou un plantage a laissé en plan.
+    /// Ce qu'une clé arrachée ou un plantage a laissé en plan, et les aperçus dont le fichier n'est plus là.
     pub fn nettoyer(&self) {
         for entree in fs::read_dir(&self.dossier).into_iter().flatten().flatten() {
-            if lire_id(&entree, PROVISOIRE).is_some() {
+            let orpheline = || lire_id(&entree, VIGNETTE).is_some_and(|id| self.chemin(&id, CHIFFRE).try_exists().is_ok_and(|present| !present));
+            if lire_id(&entree, PROVISOIRE).is_some() || orpheline() {
                 // Un reste qui résiste ne gêne personne : il n'apparaît jamais dans la liste.
                 let _ = fs::remove_file(entree.path());
             }
@@ -268,8 +293,23 @@ impl Reserve {
         Ok(Ouvert { source, cle, entete, entier })
     }
 
-    /// Chiffre une copie du fichier. L'original n'est ni modifié, ni supprimé.
+    /// Chiffre une copie du fichier, et fait son aperçu en même temps. L'original n'est ni modifié, ni supprimé.
     pub fn deposer(&self, source: &Path, suivi: &Suivi) -> Result<Fichier, Erreur> {
+        let echec = AtomicBool::new(false);
+        let nom = source.file_name().unwrap_or_default().to_string_lossy();
+        std::thread::scope(|fils| {
+            let apercu = fils.spawn(|| vignette::fabriquer(source, &nom, &|| suivi.est_annule() || echec.load(Ordering::Relaxed)));
+            let depose = self.chiffrer(source, suivi);
+            echec.store(depose.is_err(), Ordering::Relaxed);
+            // Un aperçu manqué n'enlève rien au fichier, déjà à l'abri : `rattraper_vignette` réessaiera.
+            if let (Ok(Some(vignette)), Ok(fichier)) = (apercu.join(), &depose) {
+                let _ = self.ranger_vignette(&fichier.id, &vignette, essais_pour(&nom));
+            }
+            depose
+        })
+    }
+
+    fn chiffrer(&self, source: &Path, suivi: &Suivi) -> Result<Fichier, Erreur> {
         let (mut lecture, infos) = ouvrir_source(source)?;
         let taille = infos.len();
         // Le Mac sépare les lettres de leurs accents dans les noms de fichiers, Windows et Linux non.
@@ -356,9 +396,105 @@ impl Reserve {
     pub fn supprimer(&self, id: &[u8; 16]) -> Result<(), Erreur> {
         let chemin = self.chemin(id, CHIFFRE);
         fs::remove_file(&chemin).map_err(traduire(Erreur::CleEnLectureSeule))?;
+        // S'il résiste, `nettoyer` s'en chargera : il n'a plus de fichier.
+        let _ = fs::remove_file(self.chemin(id, VIGNETTE));
         fixer_dossier(&chemin);
         Ok(())
     }
+
+    /// L'aperçu déjà rangé sur la clé. `None` s'il n'y en a pas, s'il est abîmé, ou si cette version de l'appli ou cet
+    /// ordinateur n'ont pas encore essayé de montrer un fichier qui n'a rien donné ailleurs.
+    pub fn vignette(&self, id: &[u8; 16]) -> Option<Vignette> {
+        let rangee = self.lire_vignette(id)?;
+        (rangee.vignette.corps != Corps::Rien || rangee.essais & SYSTEME != 0).then_some(rangee.vignette)
+    }
+
+    /// Fait l'aperçu d'un fichier déjà chiffré. Il passe directement dans le sous-processus, sans toucher aucun disque.
+    pub fn rattraper_vignette(&self, id: &[u8; 16], suivi: &Suivi) -> Result<Vignette, Erreur> {
+        let ouvert = self.ouvrir_fichier(id)?;
+        if !ouvert.entier {
+            return Err(Erreur::Abime);
+        }
+        if !vignette::pret() {
+            return Ok(Vignette::RIEN);
+        }
+        let nom = ouvert.entete.nom.clone();
+        let Some(vignette) = self.montrer(ouvert, &nom, suivi)? else { return Ok(Vignette::RIEN) };
+        let rangee = self.lire_vignette(id);
+        let deja = rangee.as_ref().map_or(0, |rangee| rangee.essais);
+        // Depuis la mémoire, une vidéo ne donne rien : l'aperçu fait au dépôt vaut mieux.
+        if let Some(rangee) = rangee.filter(|rangee| vignette.corps == Corps::Rien && rangee.vignette.corps != Corps::Rien) {
+            return Ok(rangee.vignette);
+        }
+        // Une clé pleine ou en lecture seule n'empêche pas de montrer ce qui vient d'être fait.
+        let _ = self.ranger_vignette(id, &vignette, deja | essais_pour(&nom));
+        Ok(vignette)
+    }
+
+    /// `None` si le sous-processus n'a pas pu être lancé.
+    fn montrer(&self, ouvert: Ouvert, nom: &str, suivi: &Suivi) -> Result<Option<Vignette>, Erreur> {
+        let recette = vignette::classer(nom).1;
+        let debut_seulement = recette == Recette::Texte;
+        let sans_espoir = matches!(recette, Recette::Aucune | Recette::Systeme | Recette::Video);
+        if sans_espoir || (ouvert.entete.taille > LIMITE_MEMOIRE && !debut_seulement) {
+            return Ok(Some(Vignette::RIEN));
+        }
+        let Some(mut atelier) = Atelier::pour_un_contenu(nom) else { return Ok(None) };
+        let mut assez = false;
+        let envoi = ouvert.dechiffrer(suivi, |clair| {
+            assez = !atelier.envoyer(clair) || debut_seulement;
+            if assez { Err(Erreur::Annule) } else { Ok(()) }
+        });
+        if !assez {
+            envoi?;
+        }
+        atelier.attendre(&|| suivi.est_annule()).map(Some).ok_or(Erreur::Annule)
+    }
+
+    fn lire_vignette(&self, id: &[u8; 16]) -> Option<VignetteRangee> {
+        let mut secret = Vec::new();
+        let limite = (DEBUT_VIGNETTE + longueur_de_vignette(2 + Vignette::TAILLE_MAX) + TAILLE_SCEAU) as u64;
+        File::open(self.chemin(id, VIGNETTE)).ok()?.take(limite).read_to_end(&mut secret).ok()?;
+        let (sel, secret) = secret.strip_prefix(MAGIE_VIGNETTE)?.split_first_chunk()?;
+        let clair = Zeroizing::new(chiffre(&self.cle_vignette(sel)).decrypt(&nonce(0), Payload { msg: secret, aad: &lier_vignette(id) }).ok()?);
+        let (&[version, essais], contenu) = clair.split_first_chunk()?;
+        let essais = if version < VERSION_VIGNETTE { 0 } else { essais };
+        Some(VignetteRangee { vignette: Vignette::decoder(contenu)?, essais })
+    }
+
+    fn ranger_vignette(&self, id: &[u8; 16], vignette: &Vignette, essais: u8) -> Result<(), Erreur> {
+        let sel = tirer::<TAILLE_SEL>()?;
+        let contenu = Zeroizing::new(vignette.encoder());
+        let mut clair = Zeroizing::new(vec![0; longueur_de_vignette(2 + contenu.len())]);
+        clair[..2].copy_from_slice(&[VERSION_VIGNETTE, essais]);
+        clair[2..2 + contenu.len()].copy_from_slice(&contenu);
+        let secret = chiffre(&self.cle_vignette(&sel)).encrypt(&nonce(0), Payload { msg: &clair, aad: &lier_vignette(id) }).map_err(|_| chiffrement_impossible())?;
+        let sur_la_cle = || traduire(Erreur::CleEnLectureSeule);
+        let mut copie = Provisoire::creer(self.chemin(id, PROVISOIRE)).map_err(sur_la_cle())?;
+        copie.ecrire(&[&MAGIE_VIGNETTE[..], &sel, &secret].concat()).map_err(sur_la_cle())?;
+        copie.achever().and_then(|()| copie.nommer(&self.chemin(id, VIGNETTE))).map_err(sur_la_cle())
+    }
+
+    fn cle_vignette(&self, sel: &[u8; TAILLE_SEL]) -> Zeroizing<[u8; 32]> {
+        deriver(Some(sel), &self.cle, b"aparte/coffre-fort/vignette")
+    }
+}
+
+/// Un genre que l'appli ne montre jamais n'a pas à être réessayé ailleurs.
+fn essais_pour(nom: &str) -> u8 {
+    if vignette::classer(nom).1 == Recette::Aucune { TOUS_LES_SYSTEMES } else { SYSTEME }
+}
+
+fn longueur_de_vignette(contenu: usize) -> usize {
+    contenu.next_multiple_of(PALIER_VIGNETTE)
+}
+
+/// Le fichier est scellé avec son aperçu : donner à l'un celui d'un autre se voit.
+fn lier_vignette(id: &[u8; 16]) -> [u8; 24] {
+    let mut lien = [0u8; 24];
+    lien[..8].copy_from_slice(MAGIE_VIGNETTE);
+    lien[8..].copy_from_slice(id);
+    lien
 }
 
 impl Ouvert {
@@ -461,7 +597,7 @@ fn lire_id(entree: &fs::DirEntry, extension: &str) -> Option<[u8; 16]> {
     Some(id)
 }
 
-fn ouvrir_source(chemin: &Path) -> Result<(File, Metadata), Erreur> {
+pub(crate) fn ouvrir_source(chemin: &Path) -> Result<(File, Metadata), Erreur> {
     let infos = fs::symlink_metadata(chemin).map_err(traduire(Erreur::LectureRefusee))?;
     if infos.is_dir() {
         return Err(Erreur::Dossier);
@@ -586,13 +722,17 @@ pub fn couper_extension(nom: &str) -> (&str, &str) {
     }
 }
 
+/// Ces marques invisibles retournent le texte : « photo[U+202E]gpj.exe » se lirait « photoexe.jpg ».
+pub(crate) fn retourne_le_texte(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Un nom que Windows, macOS et Linux acceptent tous, et qui ne peut pas désigner un autre dossier.
 fn nom_acceptable(nom: &str) -> String {
     const INTERDITS: &str = "<>:\"/\\|?*";
     let propre: String = nom
         .chars()
-        // Ces marques invisibles retournent le texte : « photo[U+202E]gpj.exe » se lirait « photoexe.jpg ».
-        .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .filter(|c| !retourne_le_texte(*c))
         .map(|c| if c.is_control() || INTERDITS.contains(c) { '_' } else { c })
         .collect();
     let propre = propre.trim_start().trim_end_matches(|c: char| c == '.' || c.is_whitespace());
@@ -951,5 +1091,41 @@ mod tests {
             droits(&banc.dossier("sortie"), 0o700);
         }
         assert_eq!(banc.noms(DOSSIER).len(), 1, "un refus a laissé un reste");
+    }
+
+    fn image() -> Vignette {
+        Vignette { corps: Corps::Onde(vec![9; vignette::NIVEAUX]), detail: Some("0:03".into()) }
+    }
+
+    #[test]
+    fn un_apercu_vide_est_reessaye_ailleurs_et_apres_une_mise_a_jour() {
+        let banc = Banc::new();
+        let id = banc.deposer("film.mov", b"peu importe").id;
+        assert_eq!(banc.reserve.vignette(&id), None, "sans exécutable indiqué, rien n'est rangé");
+        assert_eq!(banc.reserve.rattraper_vignette(&id, &Suivi::default()), Ok(Vignette::RIEN));
+        assert_eq!(banc.reserve.vignette(&id), None);
+
+        let autre_systeme = TOUS_LES_SYSTEMES ^ SYSTEME;
+        for (essais, attendu) in [(SYSTEME, Some(Vignette::RIEN)), (TOUS_LES_SYSTEMES, Some(Vignette::RIEN)), (autre_systeme, None), (0, None)] {
+            banc.reserve.ranger_vignette(&id, &Vignette::RIEN, essais).unwrap();
+            assert_eq!(banc.reserve.vignette(&id), attendu, "essais {essais:#b}");
+        }
+        banc.reserve.ranger_vignette(&id, &image(), autre_systeme).unwrap();
+        assert_eq!(banc.reserve.vignette(&id), Some(image()), "un aperçu réussi vaut partout");
+    }
+
+    #[test]
+    fn la_taille_d_un_apercu_ne_dit_rien() {
+        let banc = Banc::new();
+        banc.deposer("a", b"a");
+        let taille = |vignette: &Vignette| {
+            banc.reserve.ranger_vignette(&[1; 16], vignette, SYSTEME).unwrap();
+            assert_eq!(banc.reserve.vignette(&[1; 16]).as_ref(), Some(vignette));
+            fs::metadata(banc.reserve.chemin(&[1; 16], VIGNETTE)).unwrap().len()
+        };
+        let petite = taille(&Vignette::RIEN);
+        assert_eq!(taille(&image()), petite);
+        assert_eq!(taille(&Vignette { corps: Corps::Texte("mot ".repeat(499) + "fin"), detail: None }), petite);
+        assert_eq!(petite, (DEBUT_VIGNETTE + PALIER_VIGNETTE + TAILLE_SCEAU) as u64);
     }
 }

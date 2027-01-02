@@ -1,16 +1,20 @@
 pub mod annonce;
 pub mod barre;
 pub mod billet;
+pub mod cadre;
 pub mod coffre_fort;
 pub mod conversation;
 pub mod entree;
 pub mod explorateur;
+pub mod feu;
 pub mod fil;
 pub mod images;
 pub mod matrice;
 pub mod panneaux;
 pub mod presse;
+pub mod reglages;
 pub mod theme;
+pub mod vitrine;
 
 use std::path::PathBuf;
 

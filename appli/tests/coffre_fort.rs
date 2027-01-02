@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use aparte::coffre::Coffre;
 use aparte::fichiers::{Reserve, Suivi};
 use aparte::ui::{Appli, Ecran};
+use aparte::vignette::indiquer_executable;
 use commun::*;
-use eframe::egui::{DroppedFile, HoveredFile, Key};
+use eframe::egui::{DroppedFile, HoveredFile, Key, pos2};
 use egui_kittest::kittest::Queryable;
 
 #[derive(Debug)]
@@ -45,8 +46,9 @@ fn voir(banc: &mut Banc, texte: &str) {
 }
 
 fn ouvrir(banc: &mut Banc) {
+    indiquer_executable(env!("CARGO_BIN_EXE_aparte"));
     banc.get_by_label("Vault").click();
-    jusqua(banc, |b| b.query_by_label("Choose files").is_some());
+    jusqua(banc, |b| b.query_by_label("Add files").is_some());
     avancer(banc, Duration::from_millis(300));
 }
 
@@ -62,8 +64,10 @@ fn cliquer(banc: &mut Banc, nom: &str) {
     banc.run_steps(3);
 }
 
+/// Les fichiers rangés, et ceux qu'un dépôt n'a pas finis. Pas leurs aperçus.
 fn chiffres(cle: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(cle.join("coffre-fort")).into_iter().flatten().map(|e| e.unwrap().path()).collect()
+    let fichiers = std::fs::read_dir(cle.join("coffre-fort")).into_iter().flatten().map(|e| e.unwrap().path());
+    fichiers.filter(|chemin| chemin.extension().is_none_or(|fin| fin != "vignette")).collect()
 }
 
 fn enregistrer_image(chemin: &Path, largeur: u32, hauteur: u32) {
@@ -112,7 +116,7 @@ fn vide_puis_depots_par_glisser() {
     ouvrir(&mut banc);
     banc.get_by_label("Your vault is empty");
     apercu(&mut banc, "60-vault-empty");
-    assert!(!cle.path().join("coffre-fort").exists(), "ouvrir le panneau ne doit rien créer");
+    assert!(!cle.path().join("coffre-fort").exists(), "ouvrir la page ne doit rien créer");
 
     let chemin = |nom: &str| ordinateur.path().join(nom);
     banc.input_mut().hovered_files.push(HoveredFile { path: Some(chemin("x.pdf")), mime: String::new() });
@@ -136,8 +140,8 @@ fn vide_puis_depots_par_glisser() {
     assert!(chemin("portal.png").exists() && chemin("notes.txt").exists(), "un original a disparu");
     assert!(ordres.try_recv().is_err(), "le fichier est parti dans la discussion");
 
-    // Une fois le panneau fermé, une image glissée retourne à la discussion.
-    banc.key_press(Key::Escape);
+    // De retour dans la discussion, une image glissée est pour elle.
+    cliquer(&mut banc, "Messages");
     avancer(&mut banc, Duration::from_millis(200));
     lacher(&mut banc, &[chemin("portal.png")]);
     avancer(&mut banc, Duration::from_millis(300));
@@ -157,7 +161,7 @@ fn de_trois_a_cinq_cents_fichiers() {
             std::fs::File::options().write(true).open(gros).unwrap().set_len(4200).unwrap();
         }
         ouvrir(&mut banc);
-        banc.get_by_label_contains(&format!("{nombre} files, "));
+        voir(&mut banc, &format!("{nombre} files, "));
         assert!(banc.query_all_by_label_contains(", 2").count() < 20, "la liste ne doit dessiner que ce qui se voit");
         if nombre == 10 {
             banc.get_by_label_contains(", damaged, ");
@@ -184,7 +188,7 @@ fn choisir_regarder_ressortir_supprimer() {
     std::fs::write(chemin("notes.txt"), "à l'abri").unwrap();
     let (mut banc, _evenements, _ordres) = converser(cle.path(), 980.0, 720.0);
     ouvrir(&mut banc);
-    cliquer(&mut banc, "Choose files");
+    cliquer(&mut banc, "Add files");
     voir(&mut banc, "portal.png");
     for nom in ["portal.png", "fake.jpg", "notes.txt", "coffre.aparte", "coffre.aparte"] {
         cliquer(&mut banc, nom);
@@ -281,22 +285,31 @@ fn un_long_transfert_se_suit_et_s_annule() {
     avancer(&mut banc, Duration::from_millis(500));
     apercu(&mut banc, "72-vault-progress");
 
-    // Échap ne ferme pas tout de suite : il prévient d'abord.
-    banc.key_press(Key::Escape);
-    voir(&mut banc, "Closing now cancels this transfer.");
-    apercu(&mut banc, "73-vault-close-warning");
+    // Un autre onglet ne l'interrompt pas, et dit où il en est.
+    cliquer(&mut banc, "Messages");
+    avancer(&mut banc, Duration::from_millis(600));
+    banc.get_by_label_contains("%");
+    assert!(banc.query_by_label_contains("Encrypting").is_none());
+    apercu(&mut banc, "73-vault-from-messages");
+    banc.get_by_label_contains("Vault").click();
+    voir(&mut banc, "Encrypting 2 of 2");
     cliquer(&mut banc, "Cancel transfer");
     voir(&mut banc, "Cancelled. 1 file encrypted.");
     assert_eq!(chiffres(cle.path()).len(), 1, "il reste un fichier incomplet");
 
-    lacher(&mut banc, &[fichier_enorme(ordinateur.path())]);
-    voir(&mut banc, "Encrypting");
-    banc.key_press(Key::Escape);
-    banc.run_steps(3);
-    banc.key_press(Key::Escape);
-    banc.run_steps(3);
-    assert!(banc.query_by_label("Choose files").is_none() && banc.query_by_label_contains("Encrypting").is_none());
-    jusqua(&mut banc, |_| chiffres(cle.path()).len() == 1);
+    // Un dépôt fini derrière un autre onglet attend qu'on revienne pour le dire.
+    cliquer(&mut banc, "Dismiss");
+    std::fs::write(ordinateur.path().join("other.txt"), b"autre").unwrap();
+    lacher(&mut banc, &[ordinateur.path().join("other.txt")]);
+    cliquer(&mut banc, "Messages");
+    jusqua(&mut banc, |_| chiffres(cle.path()).len() == 2);
+    avancer(&mut banc, Duration::from_millis(300));
+    cliquer(&mut banc, "Vault");
+    voir(&mut banc, "1 file encrypted.");
+    cliquer(&mut banc, "Messages");
+    cliquer(&mut banc, "Vault");
+    voir(&mut banc, "2 files, ");
+    assert!(banc.query_by_label_contains("1 file encrypted.").is_none(), "le bilan a déjà été lu");
 }
 
 #[test]
@@ -322,11 +335,11 @@ fn petite_fenetre() {
     let (mut banc, _evenements, _ordres) = converser(cle.path(), 375.0, 640.0);
     ouvrir(&mut banc);
     apercu(&mut banc, "80-small-empty");
-    cliquer(&mut banc, "Choose files");
+    cliquer(&mut banc, "Add files");
     voir(&mut banc, "coffre.aparte");
     apercu(&mut banc, "81-small-choose");
     cliquer(&mut banc, "Cancel");
-    banc.key_press(Key::Escape);
+    cliquer(&mut banc, "Messages");
     avancer(&mut banc, Duration::from_millis(200));
 
     remplir(cle.path(), 50);
@@ -354,4 +367,41 @@ fn petite_fenetre() {
     lacher(&mut banc, &[fichier_enorme(ordinateur.path())]);
     voir(&mut banc, "Encrypting");
     apercu(&mut banc, "87-small-progress");
+}
+
+/// De vrais fichiers, pris dans le dossier que donne APARTE_ECHANTILLON : `cargo test --test coffre_fort -- --ignored`.
+#[test]
+#[ignore = "demande un dossier de vrais fichiers"]
+fn vrais_fichiers() {
+    let cle = tempfile::tempdir().unwrap();
+    let echantillon = PathBuf::from(std::env::var("APARTE_ECHANTILLON").expect("APARTE_ECHANTILLON donne un dossier"));
+    let mut sources: Vec<PathBuf> = std::fs::read_dir(echantillon).unwrap().map(|e| e.unwrap().path()).filter(|c| c.is_file()).collect();
+    sources.sort();
+    let (mut banc, _evenements, _ordres) = converser(cle.path(), 980.0, 720.0);
+    ouvrir(&mut banc);
+    let debut = Instant::now();
+    lacher(&mut banc, &sources);
+    voir(&mut banc, &format!("{} files encrypted.", sources.len()));
+    println!("{} fichiers chiffrés en {:?}", sources.len(), debut.elapsed());
+    cliquer(&mut banc, "Dismiss");
+    avancer(&mut banc, Duration::from_millis(1500));
+    apercu(&mut banc, "90-real-grid");
+    banc.hover_at(pos2(520.0, 425.0));
+    avancer(&mut banc, Duration::from_millis(600));
+    apercu(&mut banc, "91-real-lamp");
+    let debut = Instant::now();
+    for pas in 0..60 {
+        banc.hover_at(pos2(300.0 + 9.0 * pas as f32, 260.0 + 4.0 * pas as f32));
+        banc.step();
+        let formes = banc.output().shapes.clone();
+        banc.ctx.tessellate(formes, banc.ctx.pixels_per_point());
+    }
+    println!("une image sous la souris : {:?}", debut.elapsed() / 60);
+    let derniere = sources.last().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    banc.query_all_by_label_contains(&format!("{derniere}, ")).next().unwrap().click();
+    for rang in 1..=sources.len() {
+        avancer(&mut banc, Duration::from_millis(1100));
+        apercu(&mut banc, &format!("92-real-{rang:02}"));
+        cliquer(&mut banc, "Next file");
+    }
 }

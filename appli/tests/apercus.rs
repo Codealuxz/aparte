@@ -142,15 +142,24 @@ fn discuter_brouiller_bruler() {
     apercu(&mut banc, "14-inviter");
     banc.key_press(Key::Escape);
     avancer(&mut banc, Duration::from_millis(200));
+    banc.get_by_label("Burn").hover();
+    avancer(&mut banc, Duration::from_millis(900));
+    apercu(&mut banc, "15-bruler-survol");
     banc.get_by_label("Burn").click();
     avancer(&mut banc, Duration::from_millis(300));
+    banc.get_by_label("Burn for everyone").hover();
+    avancer(&mut banc, Duration::from_millis(700));
     apercu(&mut banc, "15-bruler");
     banc.get_by_label("Burn for everyone").click();
     banc.run_steps(3);
     assert!(matches!(ordres.try_recv(), Ok(Ordre::Effacer { chez }) if chez == [[1; 32], [2; 32]]));
     assert!(banc.query_by_label("Reçu. Je coupe mon téléphone.").is_none());
     banc.get_by_label("You burned the conversation. Not confirmed yet by Élise, Zina");
-    avancer(&mut banc, Duration::from_millis(900));
+    for moment in 1..=4 {
+        avancer(&mut banc, Duration::from_millis(400));
+        apercu(&mut banc, &format!("15-en-feu-{moment}"));
+    }
+    avancer(&mut banc, Duration::from_millis(1600));
     apercu(&mut banc, "15-brule");
     evenements.send(Evenement::EffaceChez { cle: [1; 32] }).unwrap();
     evenements.send(Evenement::EffaceChez { cle: [2; 32] }).unwrap();
@@ -181,17 +190,32 @@ fn reglages() {
     let dossier = tempfile::tempdir().unwrap();
     let (mut banc, _evenements, ordres) = converser(dossier.path(), 980.0, 720.0);
     banc.get_by_label("Settings").click();
-    avancer(&mut banc, Duration::from_millis(300));
-    apercu(&mut banc, "17-reglages");
-    taper(&mut banc, "Name", "2");
-    banc.get_by_label("Change name").click();
-    banc.run_steps(3);
-    assert!(matches!(ordres.try_recv(), Ok(Ordre::Pseudo(p)) if p == "Norman2"));
-    banc.get_by_label("Reduce motion").scroll_to_me();
     avancer(&mut banc, Duration::from_millis(400));
-    apercu(&mut banc, "17-reglages-bas");
+    apercu(&mut banc, "17-reglages-profil");
+    taper(&mut banc, "Name", "2");
+    banc.get_by_label("Save").click();
+    banc.run_steps(3);
+    banc.get_by_label("Name changed.");
+    assert!(matches!(ordres.try_recv(), Ok(Ordre::Pseudo(p)) if p == "Norman2"));
+    for section in ["Notifications", "Passcode", "About", "Privacy"] {
+        banc.get_by_label(section).click();
+        avancer(&mut banc, Duration::from_millis(500));
+        apercu(&mut banc, &format!("17-reglages-{}", section.to_lowercase()));
+    }
+    banc.get_by_label("Block screenshots").hover();
+    avancer(&mut banc, Duration::from_millis(1700));
+    apercu(&mut banc, "17-reglages-carte");
     banc.get_by_label("Reduce motion").click();
     banc.run_steps(3);
+    // La section ouverte se retrouve, un code à moitié tapé jamais.
+    banc.get_by_label("Passcode").click();
+    banc.run_steps(3);
+    taper(&mut banc, "Current passcode", "brouillon");
+    banc.get_by_label("Messages").click();
+    banc.run_steps(3);
+    banc.get_by_label("Settings").click();
+    banc.run_steps(3);
+    assert_eq!(champ(&banc, "Current passcode").value().unwrap_or_default(), "");
     let relu = Coffre::ouvrir(&dossier.path().join("coffre.aparte"), CODE).unwrap();
     assert!(relu.contenu.animations_reduites);
     assert_eq!(relu.contenu.pseudo, "Norman2");
@@ -233,9 +257,16 @@ fn petite_fenetre() {
     avancer(&mut banc, Duration::from_millis(1100));
     apercu(&mut banc, "21-petit-conversation");
     banc.get_by_label("Settings").click();
-    avancer(&mut banc, Duration::from_millis(300));
+    avancer(&mut banc, Duration::from_millis(400));
     apercu(&mut banc, "22-petit-reglages");
-    banc.key_press(Key::Escape);
+    for section in ["Privacy", "Notifications", "Passcode", "About"] {
+        banc.get_by_label(section).scroll_to_me();
+        avancer(&mut banc, Duration::from_millis(300));
+        banc.get_by_label(section).click();
+        avancer(&mut banc, Duration::from_millis(500));
+        apercu(&mut banc, &format!("22-petit-{}", section.to_lowercase()));
+    }
+    banc.get_by_label("Messages").click();
     avancer(&mut banc, Duration::from_millis(200));
     banc.get_by_label("Address: Élise").click();
     avancer(&mut banc, Duration::from_millis(300));

@@ -54,6 +54,9 @@ pub struct Contenu {
     pub captures_permises: bool,
     #[serde(default = "vrai")]
     pub son: bool,
+    /// La clé d'un des `SONS`. Vide : le premier.
+    #[serde(default)]
+    pub sonnerie: String,
     #[serde(default = "vrai")]
     pub notification: bool,
     /// Dire aux autres qu'on est en train d'écrire.
@@ -105,6 +108,7 @@ impl Contenu {
             brouiller_en_arriere_plan: true,
             captures_permises: false,
             son: true,
+            sonnerie: String::new(),
             notification: true,
             frappe: true,
         }

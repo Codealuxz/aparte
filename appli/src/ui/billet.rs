@@ -250,7 +250,12 @@ impl Billet {
             }
             if moi && !survole {
                 let (place, ancrage) = if etroit { (pos2(gauche, rect.bottom()), Align2::LEFT_BOTTOM) } else { (pos2(rect.right(), origine.y + 11.0), Align2::RIGHT_CENTER) };
-                ui.painter().text(place, ancrage, self.suivi(supprimes.1), mono(12.0), GRIS);
+                let recu = !self.supprime && !self.recus.is_empty() && self.transfert.is_none();
+                let coche = if recu { 17.0 } else { 0.0 };
+                let suivi = ui.painter().text(place + vec2(if etroit { coche } else { 0.0 }, 0.0), ancrage, self.suivi(supprimes.1), mono(12.0), GRIS);
+                if recu {
+                    peindre_icone(ui, icone::valider(), pos2(suivi.left() - 10.0, suivi.center().y), 13.0, GRIS);
+                }
             }
         }
 
