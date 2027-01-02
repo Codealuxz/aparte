@@ -159,7 +159,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aparte-cle
-      - run: unzip -q aparte-cle.zip
+      - name: Ouvrir l'archive
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -Command "Expand-Archive aparte-cle.zip ."
+          else
+            unzip -q aparte-cle.zip
+          fi
       - name: Installer un écran virtuel
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
@@ -179,4 +185,12 @@ jobs:
             exit 1
           fi
           cat ../journal.txt
+          if [ "$RUNNER_OS" = Windows ]; then
+            fenetre=$(powershell -NoProfile -Command "(Get-Process aparte).MainWindowTitle" | tr -d '\r')
+            echo "Fenêtre affichée : « $fenetre »"
+            if [ "$fenetre" != aparte ]; then
+              echo "::error::aparte tourne sans afficher sa fenêtre"
+              exit 1
+            fi
+          fi
           kill "$appli"
