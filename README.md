@@ -54,7 +54,7 @@ Chaque personne a besoin de sa propre clé. Ne copie jamais ton fichier `coffre.
 - On n'exclut pas un membre : il faut changer de salon et réinviter les autres.
 - Une invitation copiée reste dans le presse-papiers si tu retires la clé dans la minute.
 
-Les versions Windows et Linux compilent, mais n'ont pas encore tourné sur de vraies machines.
+Les versions Windows et Linux démarrent sur les machines de GitHub à chaque envoi, mais personne ne les a encore utilisées au quotidien.
 
 ## Compiler
 
